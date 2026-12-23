@@ -7,7 +7,9 @@ plugins {
 android {
     namespace = "com.roundsalmon4.heatmap"
     compileSdk {
-        version = release(37)
+        version = release(37) {
+            minorApiLevel = 2
+        }
     }
 
     defaultConfig {
