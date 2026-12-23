@@ -265,9 +265,19 @@ fun MapCanvas(
                     )
                 )
             }
-            for (point in screenPoints) {
-                drawCircle(color = Color.White, radius = 7.5.dp.toPx(), center = point)
-                drawCircle(color = Color(0xFF1E6EF5), radius = 4.8.dp.toPx(), center = point)
+            val markerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textAlign = Paint.Align.CENTER
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                color = android.graphics.Color.WHITE
+            }
+            for (index in screenPoints.indices) {
+                val point = screenPoints[index]
+                drawCircle(color = Color.White, radius = 10.5.dp.toPx(), center = point)
+                drawCircle(color = Color(0xFF1E6EF5), radius = 8.2.dp.toPx(), center = point)
+                val label = ordered.getOrNull(index)?.order?.toString() ?: (index + 1).toString()
+                markerTextPaint.textSize = if (label.length >= 3) 7.sp.toPx() else 10.sp.toPx()
+                val baseline = point.y - (markerTextPaint.ascent() + markerTextPaint.descent()) / 2f
+                nativeCanvas.drawText(label, point.x, baseline, markerTextPaint)
             }
 
             if (tab == AppTab.Heatmap) {

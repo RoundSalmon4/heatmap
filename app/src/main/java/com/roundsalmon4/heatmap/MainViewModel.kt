@@ -49,6 +49,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 enum class AppTab {
@@ -100,6 +101,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var gpsAnchorLon: Double? = null
     private var gpsLastLocation: Location? = null
     private var gpsLastLogMs = 0L
+    private var gpsLastJumpLogMs = 0L
+    private var gpsFilteredEastMeters = 0.0
+    private var gpsFilteredNorthMeters = 0.0
+    private var gpsLastRawEastMeters = 0.0
+    private var gpsLastRawNorthMeters = 0.0
+    private var gpsLastFixTimeMs = 0L
+    private var gpsConsecutiveJumpCount = 0
 
     init {
         AppLog.i("MainViewModel", "ViewModel created")
@@ -715,6 +723,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         gpsAnchorLon = null
         gpsLastLocation = null
         gpsLastLogMs = 0L
+        gpsLastJumpLogMs = 0L
+        gpsFilteredEastMeters = 0.0
+        gpsFilteredNorthMeters = 0.0
+        gpsLastRawEastMeters = 0.0
+        gpsLastRawNorthMeters = 0.0
+        gpsLastFixTimeMs = 0L
         gpsProvider = provider
         AppLog.i("GpsAssist", "Starting GPS guide provider=$provider floor=${active.name}")
         _uiState.update {
@@ -799,7 +813,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         gpsAnchorLat = location.latitude
         gpsAnchorLon = location.longitude
         val accuracy = if (location.hasAccuracy()) location.accuracy else 0f
+        resetGpsFilter(if (location.time > 0L) location.time else System.currentTimeMillis())
         gpsLastLogMs = System.currentTimeMillis()
+        gpsLastJumpLogMs = 0L
         AppLog.i("GpsAssist", "GPS re-anchored at sheet center accuracyMeters=${accuracy.roundToInt()} provider=${location.provider}")
         _uiState.update {
             it.copy(
@@ -808,6 +824,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 gpsStatus = "GPS re-anchored at sheet center. Accuracy +/-${accuracy.roundToInt()} m."
             )
         }
+    }
+
+    private fun resetGpsFilter(fixTimeMs: Long) {
+        gpsFilteredEastMeters = 0.0
+        gpsFilteredNorthMeters = 0.0
+        gpsLastRawEastMeters = 0.0
+        gpsLastRawNorthMeters = 0.0
+        gpsLastFixTimeMs = fixTimeMs
+        gpsConsecutiveJumpCount = 0
     }
 
     fun onGpsPermissionDenied() {
@@ -831,6 +856,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         gpsLastLocation = null
         gpsProvider = null
         gpsLastLogMs = 0L
+        gpsLastJumpLogMs = 0L
+        resetGpsFilter(0L)
         AppLog.i("GpsAssist", "GPS guide stopped")
         _uiState.update {
             it.copy(
@@ -868,25 +895,100 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val active = state.survey.activeFloor()
         val floorPlan = active.floorPlan ?: return
-        gpsLastLocation = location
+        val fixTimeMs = if (location.time > 0L) location.time else System.currentTimeMillis()
+
         if (gpsAnchorLat == null || gpsAnchorLon == null) {
+            val anchorLimit = if (location.provider == LocationManager.GPS_PROVIDER) {
+                GPS_ANCHOR_MAX_ACCURACY_GPS_METERS
+            } else {
+                GPS_ANCHOR_MAX_ACCURACY_NETWORK_METERS
+            }
+            if (accuracy > anchorLimit) {
+                AppLog.i(
+                    "GpsAssist",
+                    "Waiting for accurate anchor fix provider=${location.provider} accuracyMeters=${accuracy.roundToInt()} limitMeters=${anchorLimit.roundToInt()}"
+                )
+                _uiState.update {
+                    it.copy(gpsStatus = "Waiting for a better GPS fix (+/-${accuracy.roundToInt()} m). Near a window or outside works best.")
+                }
+                return
+            }
+            gpsLastLocation = location
             gpsAnchorLat = location.latitude
             gpsAnchorLon = location.longitude
+            resetGpsFilter(fixTimeMs)
             gpsLastLogMs = System.currentTimeMillis()
+            gpsLastJumpLogMs = 0L
             AppLog.i(
                 "GpsAssist",
-                "GPS anchored at sheet center floor=${active.name} provider=${location.provider} accuracyMeters=${accuracy.roundToInt()}"
+                "GPS anchored at sheet center floor=${active.name} provider=${location.provider} accuracyMeters=${accuracy.roundToInt()} limitMeters=${anchorLimit.roundToInt()}"
             )
             _uiState.update {
                 it.copy(
                     gpsFix = GpsFix(0.5f, 0.5f, accuracy),
                     gpsTrail = listOf(NormalizedPoint(0.5f, 0.5f)),
-                    gpsStatus = "GPS anchored at sheet center. Accuracy +/-${accuracy.roundToInt()} m. Tap Re-anchor if you leave the sheet."
+                    gpsStatus = "GPS anchored at sheet center. Accuracy +/-${accuracy.roundToInt()} m. Hold still briefly or walk slowly."
                 )
             }
             return
         }
-        val projected = projectGpsLocation(location, floorPlan) ?: return
+
+        gpsLastLocation = location
+        val anchorLat = gpsAnchorLat ?: return
+        val anchorLon = gpsAnchorLon ?: return
+        val rawEast = (location.longitude - anchorLon) * cos(Math.toRadians(anchorLat)) * 111_320.0
+        val rawNorth = (location.latitude - anchorLat) * 110_540.0
+        val dtSeconds = ((fixTimeMs - gpsLastFixTimeMs).coerceIn(200L, 5000L)) / 1000.0
+        val rawStepMeters = hypot(rawEast - gpsLastRawEastMeters, rawNorth - gpsLastRawNorthMeters)
+        val maxPlausibleMeters = GPS_JUMP_MARGIN_METERS + GPS_MAX_WALKING_SPEED_MPS * dtSeconds
+        var snapToRaw = false
+        if (rawStepMeters > maxPlausibleMeters) {
+            gpsConsecutiveJumpCount += 1
+            if (gpsConsecutiveJumpCount < GPS_JUMP_CONFIRM_COUNT) {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                if (nowElapsed - gpsLastJumpLogMs >= GPS_JUMP_LOG_INTERVAL_MS) {
+                    gpsLastJumpLogMs = nowElapsed
+                    AppLog.w(
+                        "GpsAssist",
+                        "Ignoring GPS jump count=${gpsConsecutiveJumpCount} rawStepMeters=${(rawStepMeters * 10).roundToInt() / 10.0} maxPlausibleMeters=${(maxPlausibleMeters * 10).roundToInt() / 10.0} accuracyMeters=${accuracy.roundToInt()}"
+                    )
+                }
+                _uiState.update {
+                    it.copy(gpsStatus = "Ignoring a GPS jump. Hold still or walk slowly. Accuracy +/-${accuracy.roundToInt()} m.")
+                }
+                return
+            }
+            AppLog.w(
+                "GpsAssist",
+                "GPS jump persisted count=${gpsConsecutiveJumpCount}; snapping to new position"
+            )
+            snapToRaw = true
+            gpsConsecutiveJumpCount = 0
+        } else {
+            gpsConsecutiveJumpCount = 0
+        }
+        gpsLastRawEastMeters = rawEast
+        gpsLastRawNorthMeters = rawNorth
+        gpsLastFixTimeMs = fixTimeMs
+
+        val offsetMeters = if (snapToRaw) {
+            gpsFilteredEastMeters = rawEast
+            gpsFilteredNorthMeters = rawNorth
+            0.0
+        } else {
+            hypot(rawEast - gpsFilteredEastMeters, rawNorth - gpsFilteredNorthMeters)
+        }
+        val deadbandMeters = maxOf(
+            GPS_STATIONARY_DEADBAND_MIN_METERS,
+            accuracy * GPS_STATIONARY_DEADBAND_ACCURACY_FACTOR
+        )
+        val moving = !snapToRaw && offsetMeters >= deadbandMeters
+        if (moving) {
+            gpsFilteredEastMeters += (rawEast - gpsFilteredEastMeters) * GPS_SMOOTHING_ALPHA
+            gpsFilteredNorthMeters += (rawNorth - gpsFilteredNorthMeters) * GPS_SMOOTHING_ALPHA
+        }
+
+        val projected = projectMetersToPlan(gpsFilteredEastMeters, gpsFilteredNorthMeters, floorPlan) ?: return
         val existingTrail = _uiState.value.gpsTrail
         val updatedTrail = if (existingTrail.isEmpty()) {
             listOf(projected)
@@ -904,7 +1006,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 gpsFix = GpsFix(projected.x, projected.y, accuracy),
                 gpsTrail = updatedTrail,
-                gpsStatus = "GPS guide active. Accuracy +/-${accuracy.roundToInt()} m."
+                gpsStatus = when {
+                    snapToRaw -> "GPS re-acquired position. Accuracy +/-${accuracy.roundToInt()} m."
+                    moving -> "GPS guide active. Accuracy +/-${accuracy.roundToInt()} m. Jitter filter on."
+                    else -> "GPS guide holding steady. Accuracy +/-${accuracy.roundToInt()} m."
+                }
             )
         }
         val now = System.currentTimeMillis()
@@ -912,16 +1018,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             gpsLastLogMs = now
             AppLog.i(
                 "GpsAssist",
-                "GPS fix provider=${location.provider} accuracyMeters=${accuracy.roundToInt()} planX=${(projected.x * 1000).roundToInt() / 1000f} planY=${(projected.y * 1000).roundToInt() / 1000f} trailPoints=${updatedTrail.size}"
+                "GPS fix provider=${location.provider} accuracyMeters=${accuracy.roundToInt()} rawStepMeters=${(rawStepMeters * 10).roundToInt() / 10.0} offsetMeters=${(offsetMeters * 10).roundToInt() / 10.0} moving=$moving snap=$snapToRaw planX=${(projected.x * 1000).roundToInt() / 1000f} planY=${(projected.y * 1000).roundToInt() / 1000f} trailPoints=${updatedTrail.size}"
             )
         }
     }
 
-    private fun projectGpsLocation(location: Location, floorPlan: FloorPlan): NormalizedPoint? {
-        val anchorLat = gpsAnchorLat ?: return null
-        val anchorLon = gpsAnchorLon ?: return null
-        val eastMeters = (location.longitude - anchorLon) * cos(Math.toRadians(anchorLat)) * 111_320.0
-        val northMeters = (location.latitude - anchorLat) * 110_540.0
+    private fun projectMetersToPlan(eastMeters: Double, northMeters: Double, floorPlan: FloorPlan): NormalizedPoint {
         val widthMeters = GPS_PLAN_WIDTH_METERS
         val heightMeters = widthMeters * (floorPlan.heightPx.toFloat() / floorPlan.widthPx.coerceAtLeast(1).toFloat())
         val x = 0.5f + (eastMeters / widthMeters).toFloat()
@@ -1124,9 +1226,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val RADIUS_PREVIEW_DEBOUNCE_MS = 140L
         private const val GPS_UPDATE_INTERVAL_MS = 1000L
         private const val GPS_LAST_KNOWN_MAX_AGE_MS = 120_000L
-        private const val GPS_MAX_ACCURACY_METERS = 100f
+        private const val GPS_MAX_ACCURACY_METERS = 50f
+        private const val GPS_ANCHOR_MAX_ACCURACY_GPS_METERS = 8f
+        private const val GPS_ANCHOR_MAX_ACCURACY_NETWORK_METERS = 50f
+        private const val GPS_STATIONARY_DEADBAND_MIN_METERS = 2.0
+        private const val GPS_STATIONARY_DEADBAND_ACCURACY_FACTOR = 0.75
+        private const val GPS_SMOOTHING_ALPHA = 0.4
+        private const val GPS_MAX_WALKING_SPEED_MPS = 2.5
+        private const val GPS_JUMP_MARGIN_METERS = 3.0
+        private const val GPS_JUMP_CONFIRM_COUNT = 3
         private const val GPS_MIN_TRAIL_STEP = 0.006f
         private const val GPS_MAX_TRAIL_POINTS = 600
         private const val GPS_LOG_INTERVAL_MS = 5_000L
+        private const val GPS_JUMP_LOG_INTERVAL_MS = 3_000L
     }
 }
