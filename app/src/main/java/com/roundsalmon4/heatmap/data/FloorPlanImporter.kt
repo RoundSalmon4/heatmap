@@ -3,8 +3,11 @@ package com.roundsalmon4.heatmap.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -118,6 +121,75 @@ class FloorPlanImporter(
             AppLog.e("FloorPlanImporter", "Could not prepare demo floor plan", t)
             null
         }
+    }
+
+    fun prepareCustomFloorPlan(): Bitmap? {
+        val target = store.floorPlanFile(CUSTOM_PLAN_FILE_NAME)
+        return try {
+            if (!target.isFile) {
+                val bitmap = buildCustomPlanBitmap()
+                FileOutputStream(target).use { out ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                        throw IllegalStateException("Could not write custom floor plan")
+                    }
+                }
+                AppLog.i(
+                    "FloorPlanImporter",
+                    "Created blank custom floor plan size=${bitmap.width}x${bitmap.height} file=${target.name}"
+                )
+            } else {
+                AppLog.i("FloorPlanImporter", "Using existing custom floor plan file=${target.name}")
+            }
+            val decoded = BitmapFactory.decodeFile(target.absolutePath)
+            if (decoded == null) {
+                AppLog.e("FloorPlanImporter", "Custom floor plan decode returned null")
+            } else {
+                AppLog.i(
+                    "FloorPlanImporter",
+                    "Loaded custom floor plan size=${decoded.width}x${decoded.height} file=${target.name}"
+                )
+            }
+            decoded
+        } catch (t: Throwable) {
+            AppLog.e("FloorPlanImporter", "Could not prepare custom floor plan", t)
+            null
+        }
+    }
+
+    private fun buildCustomPlanBitmap(): Bitmap {
+        val width = CUSTOM_PLAN_WIDTH
+        val height = CUSTOM_PLAN_HEIGHT
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.rgb(247, 244, 238))
+        val minorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(232, 226, 216)
+            strokeWidth = 1.5f
+        }
+        val majorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(216, 209, 198)
+            strokeWidth = 3f
+        }
+        var x = 0
+        while (x <= width) {
+            val paint = if (x % 200 == 0) majorPaint else minorPaint
+            canvas.drawLine(x.toFloat(), 0f, x.toFloat(), height.toFloat(), paint)
+            x += 40
+        }
+        var y = 0
+        while (y <= height) {
+            val paint = if (y % 200 == 0) majorPaint else minorPaint
+            canvas.drawLine(0f, y.toFloat(), width.toFloat(), y.toFloat(), paint)
+            y += 40
+        }
+        val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(205, 198, 188)
+            strokeWidth = 4f
+            style = Paint.Style.STROKE
+            pathEffect = DashPathEffect(floatArrayOf(16f, 12f), 0f)
+        }
+        canvas.drawRect(110f, 90f, 1490f, 910f, guidePaint)
+        return bitmap
     }
 
     fun loadBitmap(fileName: String): Bitmap? {
@@ -282,6 +354,9 @@ class FloorPlanImporter(
     }
 
     companion object {
+        const val CUSTOM_PLAN_FILE_NAME = "custom_floorplan.png"
+        private const val CUSTOM_PLAN_WIDTH = 1600
+        private const val CUSTOM_PLAN_HEIGHT = 1000
         private const val MAX_IMAGE_SIDE = 2400
         private const val MAX_PDF_SIDE = 2000
     }

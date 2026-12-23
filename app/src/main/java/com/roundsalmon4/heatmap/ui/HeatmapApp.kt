@@ -11,6 +11,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -115,15 +116,31 @@ fun HeatmapApp(viewModel: MainViewModel) {
                     )
                 },
                 actions = {
-                    TextButton(onClick = {
-                        importLauncher.launch(arrayOf("image/*", "application/pdf"))
-                    }) {
+                    val actionPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    TextButton(
+                        onClick = viewModel::startBlankPlan,
+                        contentPadding = actionPadding
+                    ) {
+                        Text("New")
+                    }
+                    TextButton(
+                        onClick = {
+                            importLauncher.launch(arrayOf("image/*", "application/pdf"))
+                        },
+                        contentPadding = actionPadding
+                    ) {
                         Text("Import")
                     }
-                    TextButton(onClick = viewModel::loadDemo) {
+                    TextButton(
+                        onClick = viewModel::loadDemo,
+                        contentPadding = actionPadding
+                    ) {
                         Text("Demo")
                     }
-                    TextButton(onClick = { showLogs = true }) {
+                    TextButton(
+                        onClick = { showLogs = true },
+                        contentPadding = actionPadding
+                    ) {
                         Text("Logs")
                     }
                 }
@@ -157,7 +174,9 @@ fun HeatmapApp(viewModel: MainViewModel) {
                     pendingPoint = state.pendingPoint,
                     tab = state.selectedTab,
                     isBusy = state.isBusy,
+                    wallDrawingEnabled = state.selectedTab == AppTab.Survey && state.wallDrawingEnabled,
                     onTap = viewModel::onMapTap,
+                    onWallStrokeFinished = viewModel::addWallStroke,
                     modifier = Modifier.fillMaxSize()
                 )
 
@@ -374,46 +393,100 @@ private fun SurveyControls(
     viewModel: MainViewModel,
     onMeasureClick: () -> Unit
 ) {
+    val isCustomPlan = state.survey.floorPlan?.isCustom == true
+    if (isCustomPlan) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FilterChip(
+                selected = !state.wallDrawingEnabled,
+                onClick = { viewModel.setWallDrawing(false) },
+                enabled = !state.isBusy,
+                label = { Text("Place points") }
+            )
+            FilterChip(
+                selected = state.wallDrawingEnabled,
+                onClick = { viewModel.setWallDrawing(true) },
+                enabled = !state.isBusy,
+                label = { Text("Draw walls") }
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            if (state.wallDrawingEnabled) {
+                OutlinedButton(
+                    onClick = viewModel::undoLastWallStroke,
+                    enabled = state.survey.wallStrokes.isNotEmpty() && !state.isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Undo wall")
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+    }
     Text(
         text = state.statusMessage,
         style = MaterialTheme.typography.bodyMedium,
         maxLines = 3,
         overflow = TextOverflow.Ellipsis
     )
-    Spacer(modifier = Modifier.height(10.dp))
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Button(
-            onClick = onMeasureClick,
-            enabled = state.pendingPoint != null && !state.isBusy,
-            modifier = Modifier.weight(1f)
+    if (isCustomPlan && state.wallDrawingEnabled) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            if (state.isScanning) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.onPrimary
-                )
-                Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Drag on the sheet to sketch walls. ${state.survey.wallStrokes.size} strokes on the plan.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
+                onClick = viewModel::clearWallStrokes,
+                enabled = state.survey.wallStrokes.isNotEmpty() && !state.isBusy
+            ) {
+                Text("Clear walls")
             }
-            Text(if (state.isScanning) "Scanning..." else "Measure here")
         }
-        Spacer(modifier = Modifier.width(8.dp))
-        OutlinedButton(
-            onClick = viewModel::removeLastPoint,
-            enabled = state.survey.points.isNotEmpty() && !state.isBusy
+    } else {
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Remove last")
+            Button(
+                onClick = onMeasureClick,
+                enabled = state.pendingPoint != null && !state.isBusy,
+                modifier = Modifier.weight(1f)
+            ) {
+                if (state.isScanning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+                Text(if (state.isScanning) "Scanning..." else "Measure here")
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            OutlinedButton(
+                onClick = viewModel::removeLastPoint,
+                enabled = state.survey.points.isNotEmpty() && !state.isBusy
+            ) {
+                Text("Remove last")
+            }
         }
+        Text(
+            text = "Tap the plan to place the orange marker. Double-tap the plan to reset zoom. Real captures need Wi-Fi on, Location on, and location permission.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 8.dp)
+        )
     }
-    Text(
-        text = "Tap the plan to place the orange marker. Double-tap the plan to reset zoom. Real captures need Wi-Fi on, Location on, and location permission.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(top = 8.dp)
-    )
 }
 
 @Composable

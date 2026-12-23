@@ -7,6 +7,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
@@ -42,6 +43,8 @@ import com.roundsalmon4.heatmap.AppTab
 import com.roundsalmon4.heatmap.model.NormalizedPoint
 import com.roundsalmon4.heatmap.model.Survey
 import com.roundsalmon4.heatmap.model.bestRssiFor
+
+private const val WALL_POINT_MIN_DISTANCE = 0.006f
 
 data class MapGeometry(
     val left: Float,
@@ -91,12 +94,15 @@ fun MapCanvas(
     pendingPoint: NormalizedPoint?,
     tab: AppTab,
     isBusy: Boolean,
+    wallDrawingEnabled: Boolean,
     onTap: (NormalizedPoint) -> Unit,
+    onWallStrokeFinished: (List<NormalizedPoint>) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
+    var activeWallStroke by remember { mutableStateOf<List<NormalizedPoint>>(emptyList()) }
 
     val plan = survey.floorPlan
     val planKey = plan?.fileName ?: "none"
@@ -106,17 +112,72 @@ fun MapCanvas(
         zoom = 1f
         pan = Offset.Zero
     }
+    LaunchedEffect(planKey, wallDrawingEnabled) {
+        if (!wallDrawingEnabled) activeWallStroke = emptyList()
+    }
 
     val geometry = remember(canvasSize, planWidth, planHeight, zoom, pan) {
         computeMapGeometry(canvasSize, planWidth, planHeight, zoom, pan)
     }
     val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnWallStroke by rememberUpdatedState(onWallStrokeFinished)
     val currentTab by rememberUpdatedState(tab)
     val currentBusy by rememberUpdatedState(isBusy)
 
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
         zoom = (zoom * zoomChange).coerceIn(1f, 5f)
         pan += panChange
+    }
+
+    val gestureModifier = if (wallDrawingEnabled) {
+        Modifier.pointerInput(planKey, planWidth, planHeight, canvasSize, zoom, pan, wallDrawingEnabled) {
+            detectDragGestures(
+                onDragStart = { offset ->
+                    val start = geometry?.normalized(offset)
+                    activeWallStroke = if (start != null) listOf(start) else emptyList()
+                },
+                onDrag = { change, _ ->
+                    change.consume()
+                    val point = geometry?.normalized(change.position)
+                    if (point != null) {
+                        val last = activeWallStroke.lastOrNull()
+                        if (last == null) {
+                            activeWallStroke = listOf(point)
+                        } else {
+                            val dx = point.x - last.x
+                            val dy = point.y - last.y
+                            if (dx * dx + dy * dy > WALL_POINT_MIN_DISTANCE * WALL_POINT_MIN_DISTANCE) {
+                                activeWallStroke = activeWallStroke + point
+                            }
+                        }
+                    }
+                },
+                onDragEnd = {
+                    val finished = activeWallStroke
+                    activeWallStroke = emptyList()
+                    if (finished.size >= 2) currentOnWallStroke(finished)
+                },
+                onDragCancel = {
+                    activeWallStroke = emptyList()
+                }
+            )
+        }
+    } else {
+        Modifier
+            .pointerInput(planKey, planWidth, planHeight, canvasSize, zoom, pan, tab, isBusy) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        zoom = 1f
+                        pan = Offset.Zero
+                    },
+                    onTap = { offset ->
+                        if (currentTab == AppTab.Survey && !currentBusy) {
+                            geometry?.normalized(offset)?.let { currentOnTap(it) }
+                        }
+                    }
+                )
+            }
+            .transformable(state = transformState)
     }
 
     Box(
@@ -127,20 +188,7 @@ fun MapCanvas(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(planKey, planWidth, planHeight, canvasSize, zoom, pan, tab, isBusy) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            zoom = 1f
-                            pan = Offset.Zero
-                        },
-                        onTap = { offset ->
-                            if (currentTab == AppTab.Survey && !currentBusy) {
-                                geometry?.normalized(offset)?.let { currentOnTap(it) }
-                            }
-                        }
-                    )
-                }
-                .transformable(state = transformState)
+                .then(gestureModifier)
         ) {
             val currentGeometry = computeMapGeometry(
                 canvasSize = canvasSize,
@@ -163,6 +211,23 @@ fun MapCanvas(
 
             if (tab == AppTab.Heatmap && heatmap != null) {
                 nativeCanvas.drawBitmap(heatmap.asAndroidBitmap(), null, target, bitmapPaint)
+            }
+
+            for (stroke in survey.wallStrokes) {
+                drawWallStroke(
+                    points = stroke,
+                    geometry = currentGeometry,
+                    color = Color(0xFF4A4F57),
+                    width = 4.5.dp.toPx()
+                )
+            }
+            if (wallDrawingEnabled && activeWallStroke.isNotEmpty()) {
+                drawWallStroke(
+                    points = activeWallStroke,
+                    geometry = currentGeometry,
+                    color = Color(0xFF1565C0),
+                    width = 4.dp.toPx()
+                )
             }
 
             val ordered = survey.points.sortedBy { it.order }
@@ -218,7 +283,7 @@ fun MapCanvas(
                 }
             }
 
-            if (tab == AppTab.Survey && pendingPoint != null) {
+            if (tab == AppTab.Survey && !wallDrawingEnabled && pendingPoint != null) {
                 val marker = currentGeometry.screen(pendingPoint.x, pendingPoint.y)
                 drawCircle(color = Color.White.copy(alpha = 0.95f), radius = 12.dp.toPx(), center = marker)
                 drawCircle(
@@ -239,6 +304,36 @@ fun MapCanvas(
             )
         }
     }
+}
+
+private fun DrawScope.drawWallStroke(
+    points: List<NormalizedPoint>,
+    geometry: MapGeometry,
+    color: Color,
+    width: Float
+) {
+    if (points.isEmpty()) return
+    if (points.size == 1) {
+        drawCircle(
+            color = color,
+            radius = width,
+            center = geometry.screen(points[0].x, points[0].y)
+        )
+        return
+    }
+    val path = Path().apply {
+        val first = geometry.screen(points[0].x, points[0].y)
+        moveTo(first.x, first.y)
+        for (index in 1 until points.size) {
+            val next = geometry.screen(points[index].x, points[index].y)
+            lineTo(next.x, next.y)
+        }
+    }
+    drawPath(
+        path = path,
+        color = color,
+        style = Stroke(width = width, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    )
 }
 
 private fun DrawScope.drawApBadge(

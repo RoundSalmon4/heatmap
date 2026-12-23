@@ -47,6 +47,7 @@ data class MainUiState(
     val pendingPoint: NormalizedPoint? = null,
     val isScanning: Boolean = false,
     val isImporting: Boolean = false,
+    val wallDrawingEnabled: Boolean = false,
     val statusMessage: String = "Loading survey...",
     val snackbarMessage: String? = null,
     val availableSsids: List<String> = emptyList(),
@@ -144,6 +145,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 pendingPoint = null,
                 isScanning = false,
                 isImporting = false,
+                wallDrawingEnabled = false,
                 availableSsids = available,
                 effectiveBandFilter = resolved.bandFilter,
                 radiusFraction = HeatmapEngine.recommendedRadius(resolved.points.size),
@@ -202,6 +204,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             heatmapBuilding = false,
                             pendingPoint = null,
                             isImporting = false,
+                            wallDrawingEnabled = false,
                             availableSsids = emptyList(),
                             effectiveBandFilter = BandFilter.All,
                             radiusFraction = HeatmapEngine.recommendedRadius(0),
@@ -234,8 +237,132 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun startBlankPlan() {
+        if (_uiState.value.isImporting) return
+        AppLog.i("MainViewModel", "Start blank plan requested")
+        viewModelScope.launch {
+            val oldFileName = _uiState.value.survey.floorPlan?.fileName
+            val bitmap = withContext(Dispatchers.IO) { importer.prepareCustomFloorPlan() }
+            if (bitmap == null) {
+                AppLog.e("MainViewModel", "Blank custom plan image could not be created")
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Could not create a blank floor plan. Try again.",
+                        snackbarMessage = "Could not create blank floor plan"
+                    )
+                }
+                return@launch
+            }
+            val floorPlan = FloorPlan(
+                fileName = FloorPlanImporter.CUSTOM_PLAN_FILE_NAME,
+                sourceName = "Sketched on device",
+                widthPx = 1600,
+                heightPx = 1000,
+                widthMeters = 14f,
+                isCustom = true
+            )
+            val fresh = Survey(
+                name = "My home",
+                floorPlan = floorPlan,
+                points = emptyList(),
+                selectedSsid = null,
+                bandFilter = BandFilter.All,
+                radiusFraction = null,
+                wallStrokes = emptyList()
+            )
+            if (!oldFileName.isNullOrBlank() && oldFileName != floorPlan.fileName) {
+                withContext(Dispatchers.IO) { store.deleteFloorPlan(oldFileName) }
+            }
+            heatmapJob?.cancel()
+            radiusPreviewJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    survey = fresh,
+                    selectedTab = AppTab.Survey,
+                    floorPlanImage = bitmap.asImageBitmap(),
+                    heatmapImage = null,
+                    heatmapBuilding = false,
+                    pendingPoint = null,
+                    isScanning = false,
+                    isImporting = false,
+                    wallDrawingEnabled = true,
+                    availableSsids = emptyList(),
+                    effectiveBandFilter = BandFilter.All,
+                    radiusFraction = HeatmapEngine.recommendedRadius(0),
+                    statusMessage = "Blank plan ready. Drag on the sheet to sketch walls and room outlines.",
+                    snackbarMessage = "Blank floor plan ready"
+                )
+            }
+            withContext(Dispatchers.IO) { store.saveSurvey(fresh) }
+            AppLog.i("MainViewModel", "Blank custom plan ready floorPlanImage=${bitmap != null}")
+        }
+    }
+
+    fun setWallDrawing(enabled: Boolean) {
+        val state = _uiState.value
+        if (state.survey.floorPlan?.isCustom != true || state.isBusy) return
+        if (state.wallDrawingEnabled == enabled) return
+        AppLog.i("MainViewModel", "Wall drawing mode enabled=$enabled strokes=${state.survey.wallStrokes.size}")
+        _uiState.update {
+            it.copy(
+                wallDrawingEnabled = enabled,
+                pendingPoint = if (enabled) null else it.pendingPoint,
+                statusMessage = if (enabled) {
+                    "Drag on the sheet to draw walls. Switch to Place points when done."
+                } else {
+                    "Tap the plan to place a marker, then tap Measure here."
+                }
+            )
+        }
+    }
+
+    fun addWallStroke(points: List<NormalizedPoint>) {
+        val state = _uiState.value
+        if (state.survey.floorPlan?.isCustom != true || points.size < 2) return
+        val updated = state.survey.copy(wallStrokes = state.survey.wallStrokes + listOf(points))
+        AppLog.i(
+            "MainViewModel",
+            "Wall stroke added points=${points.size} strokes=${updated.wallStrokes.size}"
+        )
+        _uiState.update {
+            it.copy(
+                survey = updated,
+                statusMessage = "Wall stroke added. ${updated.wallStrokes.size} strokes on the plan."
+            )
+        }
+        persistSurvey(updated)
+    }
+
+    fun undoLastWallStroke() {
+        val state = _uiState.value
+        if (state.survey.floorPlan?.isCustom != true || state.survey.wallStrokes.isEmpty()) return
+        val updated = state.survey.copy(wallStrokes = state.survey.wallStrokes.dropLast(1))
+        AppLog.i("MainViewModel", "Wall stroke removed remaining=${updated.wallStrokes.size}")
+        _uiState.update {
+            it.copy(
+                survey = updated,
+                statusMessage = "Removed last wall stroke. ${updated.wallStrokes.size} remaining."
+            )
+        }
+        persistSurvey(updated)
+    }
+
+    fun clearWallStrokes() {
+        val state = _uiState.value
+        if (state.survey.floorPlan?.isCustom != true || state.survey.wallStrokes.isEmpty()) return
+        val updated = state.survey.copy(wallStrokes = emptyList())
+        AppLog.i("MainViewModel", "Wall strokes cleared count=${state.survey.wallStrokes.size}")
+        _uiState.update {
+            it.copy(
+                survey = updated,
+                statusMessage = "All wall strokes cleared."
+            )
+        }
+        persistSurvey(updated)
+    }
+
     fun onMapTap(point: NormalizedPoint) {
-        if (_uiState.value.isBusy) return
+        if (_uiState.value.isBusy || _uiState.value.wallDrawingEnabled) return
         AppLog.i("MainViewModel", "Map tap placed pending marker x=${point.x} y=${point.y}")
         _uiState.update {
             it.copy(
@@ -260,6 +387,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun measureAtPending() {
         val state = _uiState.value
         val pending = state.pendingPoint
+        if (state.wallDrawingEnabled) return
         if (pending == null) {
             _uiState.update {
                 it.copy(statusMessage = "Tap the plan first to place the marker for this measurement.")
@@ -488,7 +616,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun loadFloorPlanBitmap(floorPlan: FloorPlan?): ImageBitmap? {
         if (floorPlan == null) return null
         val bitmap = withContext(Dispatchers.IO) {
-            if (floorPlan.isDemo || floorPlan.fileName == DemoContent.DEMO_FILE_NAME) {
+            if (floorPlan.isCustom || floorPlan.fileName == FloorPlanImporter.CUSTOM_PLAN_FILE_NAME) {
+                importer.prepareCustomFloorPlan()
+            } else if (floorPlan.isDemo || floorPlan.fileName == DemoContent.DEMO_FILE_NAME) {
                 importer.prepareDemoFloorPlan()
             } else {
                 importer.loadBitmap(floorPlan.fileName)

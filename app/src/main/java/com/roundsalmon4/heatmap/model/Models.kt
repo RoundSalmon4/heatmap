@@ -57,7 +57,8 @@ data class FloorPlan(
     val widthPx: Int,
     val heightPx: Int,
     val widthMeters: Float = 14f,
-    val isDemo: Boolean = false
+    val isDemo: Boolean = false,
+    val isCustom: Boolean = false
 )
 
 @Serializable
@@ -68,9 +69,11 @@ data class Survey(
     val points: List<SamplePoint> = emptyList(),
     val selectedSsid: String? = null,
     val bandFilter: BandFilter = BandFilter.All,
-    val radiusFraction: Float? = null
+    val radiusFraction: Float? = null,
+    val wallStrokes: List<List<NormalizedPoint>> = emptyList()
 )
 
+@Serializable
 data class NormalizedPoint(val x: Float, val y: Float)
 
 fun SamplePoint.bestRssiFor(ssid: String, bandFilter: BandFilter): Int? =
