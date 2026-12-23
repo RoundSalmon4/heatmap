@@ -61,20 +61,51 @@ data class FloorPlan(
     val isCustom: Boolean = false
 )
 
+const val GPS_PLAN_WIDTH_METERS = 28f
+
 @Serializable
-data class Survey(
-    val version: Int = 1,
-    val name: String = "Home survey",
+data class FloorData(
+    val id: String = "floor-1",
+    val name: String = "Floor 1",
     val floorPlan: FloorPlan? = null,
     val points: List<SamplePoint> = emptyList(),
+    val wallStrokes: List<List<NormalizedPoint>> = emptyList(),
+    val radiusFraction: Float? = null
+)
+
+@Serializable
+data class Survey(
+    val version: Int = 2,
+    val name: String = "Home survey",
+    val floors: List<FloorData> = listOf(FloorData()),
+    val selectedFloorId: String? = null,
     val selectedSsid: String? = null,
-    val bandFilter: BandFilter = BandFilter.All,
-    val radiusFraction: Float? = null,
-    val wallStrokes: List<List<NormalizedPoint>> = emptyList()
+    val bandFilter: BandFilter = BandFilter.All
 )
 
 @Serializable
 data class NormalizedPoint(val x: Float, val y: Float)
+
+data class GpsFix(
+    val x: Float,
+    val y: Float,
+    val accuracyMeters: Float = 0f
+)
+
+fun Survey.activeFloor(): FloorData =
+    floors.firstOrNull { it.id == selectedFloorId } ?: floors.firstOrNull() ?: FloorData()
+
+fun Survey.updateActiveFloor(transform: (FloorData) -> FloorData): Survey {
+    val active = activeFloor()
+    val updatedFloors = floors.map { floor ->
+        if (floor.id == active.id) transform(floor) else floor
+    }
+    return copy(floors = updatedFloors, selectedFloorId = active.id)
+}
+
+fun Survey.allPoints(): List<SamplePoint> = floors.flatMap { it.points }
+
+fun Survey.totalPointCount(): Int = floors.sumOf { it.points.size }
 
 fun SamplePoint.bestRssiFor(ssid: String, bandFilter: BandFilter): Int? =
     observations.asSequence()
@@ -83,7 +114,7 @@ fun SamplePoint.bestRssiFor(ssid: String, bandFilter: BandFilter): Int? =
 
 fun Survey.availableSsids(): List<String> {
     val strongest = LinkedHashMap<String, Int>()
-    for (point in points) {
+    for (point in allPoints()) {
         for (observation in point.observations) {
             if (observation.ssid.isBlank()) continue
             val current = strongest[observation.ssid]
@@ -98,6 +129,7 @@ fun Survey.availableSsids(): List<String> {
 }
 
 fun Survey.hasBand(band: BandFilter): Boolean {
+    val points = allPoints()
     if (band == BandFilter.All) return points.any { it.observations.isNotEmpty() }
     return points.any { point -> point.observations.any { band.accepts(it.band) } }
 }

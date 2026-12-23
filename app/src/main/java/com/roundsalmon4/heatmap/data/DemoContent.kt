@@ -1,6 +1,8 @@
 package com.roundsalmon4.heatmap.data
 
 import com.roundsalmon4.heatmap.model.Band
+import com.roundsalmon4.heatmap.model.BandFilter
+import com.roundsalmon4.heatmap.model.FloorData
 import com.roundsalmon4.heatmap.model.FloorPlan
 import com.roundsalmon4.heatmap.model.Observation
 import com.roundsalmon4.heatmap.model.SamplePoint
@@ -109,8 +111,9 @@ object DemoContent {
                 )
             )
         }
-        return Survey(
-            name = "Demo residence",
+        val floor = FloorData(
+            id = "floor-ground",
+            name = "Ground Floor",
             floorPlan = FloorPlan(
                 fileName = DEMO_FILE_NAME,
                 sourceName = "Built-in demo floor plan",
@@ -120,9 +123,16 @@ object DemoContent {
                 isDemo = true
             ),
             points = points,
-            selectedSsid = HOME_SSID,
-            bandFilter = com.roundsalmon4.heatmap.model.BandFilter.All,
+            wallStrokes = emptyList(),
             radiusFraction = null
+        )
+        return Survey(
+            version = 2,
+            name = "Demo residence",
+            floors = listOf(floor),
+            selectedFloorId = floor.id,
+            selectedSsid = HOME_SSID,
+            bandFilter = BandFilter.All
         )
     }
 }

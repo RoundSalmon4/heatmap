@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        viewModel.stopGpsAssist()
         AppLog.i("MainActivity", "onStop")
         super.onStop()
     }

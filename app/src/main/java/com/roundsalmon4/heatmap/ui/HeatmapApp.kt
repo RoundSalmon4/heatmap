@@ -64,6 +64,7 @@ import com.roundsalmon4.heatmap.MainViewModel
 import com.roundsalmon4.heatmap.heatmap.HeatmapEngine
 import com.roundsalmon4.heatmap.heatmap.HeatmapPalette
 import com.roundsalmon4.heatmap.model.BandFilter
+import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.hasBand
 import kotlin.math.roundToInt
 
@@ -95,6 +96,21 @@ fun HeatmapApp(viewModel: MainViewModel) {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) viewModel.importFloorPlan(uri)
+    }
+
+    val gpsPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            viewModel.startGpsAssist()
+        } else {
+            viewModel.onGpsPermissionDenied()
+        }
     }
 
     LaunchedEffect(state.snackbarMessage) {
@@ -175,6 +191,9 @@ fun HeatmapApp(viewModel: MainViewModel) {
                     tab = state.selectedTab,
                     isBusy = state.isBusy,
                     wallDrawingEnabled = state.selectedTab == AppTab.Survey && state.wallDrawingEnabled,
+                    gpsEnabled = state.selectedTab == AppTab.Survey && state.gpsEnabled,
+                    gpsFix = state.gpsFix,
+                    gpsTrail = state.gpsTrail,
                     onTap = viewModel::onMapTap,
                     onWallStrokeFinished = viewModel::addWallStroke,
                     modifier = Modifier.fillMaxSize()
@@ -214,6 +233,26 @@ fun HeatmapApp(viewModel: MainViewModel) {
                             )
                         }
                     },
+                    onGpsClick = {
+                        if (state.gpsEnabled) {
+                            viewModel.stopGpsAssist()
+                        } else {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.ACCESS_FINE_LOCATION
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                viewModel.startGpsAssist()
+                            } else {
+                                gpsPermissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
+                                )
+                            }
+                        }
+                    },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
@@ -246,8 +285,9 @@ private fun SurveyBadge(state: MainUiState, modifier: Modifier = Modifier) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            val activeFloor = state.survey.activeFloor()
             Text(
-                text = "${state.survey.points.size} survey points",
+                text = "${activeFloor.name}: ${activeFloor.points.size} points",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -260,6 +300,7 @@ private fun ControlsPanel(
     state: MainUiState,
     viewModel: MainViewModel,
     onMeasureClick: () -> Unit,
+    onGpsClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -270,15 +311,52 @@ private fun ControlsPanel(
         shadowElevation = 6.dp
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
+            FloorSwitcher(state = state, viewModel = viewModel)
+            Spacer(modifier = Modifier.height(4.dp))
             if (state.selectedTab == AppTab.Heatmap) {
                 HeatmapControls(state = state, viewModel = viewModel)
             } else {
                 SurveyControls(
                     state = state,
                     viewModel = viewModel,
-                    onMeasureClick = onMeasureClick
+                    onMeasureClick = onMeasureClick,
+                    onGpsClick = onGpsClick
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun FloorSwitcher(state: MainUiState, viewModel: MainViewModel) {
+    val activeFloorId = state.survey.activeFloor().id
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        for (floor in state.survey.floors) {
+            FilterChip(
+                selected = floor.id == activeFloorId,
+                onClick = { viewModel.selectFloor(floor.id) },
+                enabled = !state.isBusy,
+                label = {
+                    Text(
+                        text = "${floor.name} (${floor.points.size})",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            )
+        }
+        TextButton(
+            onClick = viewModel::addFloor,
+            enabled = !state.isBusy,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+        ) {
+            Text("+ Floor")
         }
     }
 }
@@ -391,9 +469,11 @@ private fun HeatmapControls(state: MainUiState, viewModel: MainViewModel) {
 private fun SurveyControls(
     state: MainUiState,
     viewModel: MainViewModel,
-    onMeasureClick: () -> Unit
+    onMeasureClick: () -> Unit,
+    onGpsClick: () -> Unit
 ) {
-    val isCustomPlan = state.survey.floorPlan?.isCustom == true
+    val activeFloor = state.survey.activeFloor()
+    val isCustomPlan = activeFloor.floorPlan?.isCustom == true
     if (isCustomPlan) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -416,13 +496,15 @@ private fun SurveyControls(
             if (state.wallDrawingEnabled) {
                 OutlinedButton(
                     onClick = viewModel::undoLastWallStroke,
-                    enabled = state.survey.wallStrokes.isNotEmpty() && !state.isBusy,
+                    enabled = activeFloor.wallStrokes.isNotEmpty() && !state.isBusy,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text("Undo wall")
                 }
             }
         }
+        Spacer(modifier = Modifier.height(4.dp))
+        GpsControls(state = state, viewModel = viewModel, onGpsClick = onGpsClick)
         Spacer(modifier = Modifier.height(6.dp))
     }
     Text(
@@ -439,14 +521,14 @@ private fun SurveyControls(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Drag on the sheet to sketch walls. ${state.survey.wallStrokes.size} strokes on the plan.",
+                text = "Drag on the sheet to sketch walls. ${activeFloor.wallStrokes.size} strokes on ${activeFloor.name}.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f)
             )
             TextButton(
                 onClick = viewModel::clearWallStrokes,
-                enabled = state.survey.wallStrokes.isNotEmpty() && !state.isBusy
+                enabled = activeFloor.wallStrokes.isNotEmpty() && !state.isBusy
             ) {
                 Text("Clear walls")
             }
@@ -475,7 +557,7 @@ private fun SurveyControls(
             Spacer(modifier = Modifier.width(8.dp))
             OutlinedButton(
                 onClick = viewModel::removeLastPoint,
-                enabled = state.survey.points.isNotEmpty() && !state.isBusy
+                enabled = activeFloor.points.isNotEmpty() && !state.isBusy
             ) {
                 Text("Remove last")
             }
@@ -485,6 +567,53 @@ private fun SurveyControls(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 8.dp)
+        )
+    }
+}
+
+@Composable
+private fun GpsControls(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    onGpsClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        OutlinedButton(
+            onClick = onGpsClick,
+            enabled = !state.isBusy,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text(if (state.gpsEnabled) "Stop GPS" else "Use GPS")
+        }
+        if (state.gpsEnabled) {
+            OutlinedButton(
+                onClick = viewModel::reanchorGps,
+                enabled = state.gpsFix != null && !state.isBusy,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text("Re-anchor")
+            }
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        val fix = state.gpsFix
+        if (state.gpsEnabled && fix != null) {
+            Text(
+                text = "GPS +/-${fix.accuracyMeters.roundToInt()} m",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+    if (state.gpsStatus.isNotBlank()) {
+        Text(
+            text = state.gpsStatus,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp)
         )
     }
 }

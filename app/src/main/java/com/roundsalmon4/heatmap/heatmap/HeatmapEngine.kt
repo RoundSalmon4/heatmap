@@ -5,6 +5,7 @@ import android.os.SystemClock
 import com.roundsalmon4.heatmap.logging.AppLog
 import com.roundsalmon4.heatmap.model.BandFilter
 import com.roundsalmon4.heatmap.model.Survey
+import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.bestRssiFor
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -77,12 +78,13 @@ object HeatmapEngine {
     }
 
     fun samplesFor(survey: Survey, ssid: String?, bandFilter: BandFilter): List<HeatSample> {
-        if (ssid.isNullOrBlank() || survey.points.isEmpty()) return emptyList()
-        val hasMatchingObservation = survey.points.any { point ->
+        val floor = survey.activeFloor()
+        if (ssid.isNullOrBlank() || floor.points.isEmpty()) return emptyList()
+        val hasMatchingObservation = floor.points.any { point ->
             point.observations.any { it.ssid == ssid && bandFilter.accepts(it.band) }
         }
         if (!hasMatchingObservation) return emptyList()
-        return survey.points.map { point ->
+        return floor.points.map { point ->
             val best = point.bestRssiFor(ssid, bandFilter)
             HeatSample(
                 x = point.x,

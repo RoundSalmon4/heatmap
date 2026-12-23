@@ -40,8 +40,11 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.roundsalmon4.heatmap.AppTab
+import com.roundsalmon4.heatmap.model.GPS_PLAN_WIDTH_METERS
+import com.roundsalmon4.heatmap.model.GpsFix
 import com.roundsalmon4.heatmap.model.NormalizedPoint
 import com.roundsalmon4.heatmap.model.Survey
+import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.bestRssiFor
 
 private const val WALL_POINT_MIN_DISTANCE = 0.006f
@@ -95,6 +98,9 @@ fun MapCanvas(
     tab: AppTab,
     isBusy: Boolean,
     wallDrawingEnabled: Boolean,
+    gpsEnabled: Boolean,
+    gpsFix: GpsFix?,
+    gpsTrail: List<NormalizedPoint>,
     onTap: (NormalizedPoint) -> Unit,
     onWallStrokeFinished: (List<NormalizedPoint>) -> Unit,
     modifier: Modifier = Modifier
@@ -104,8 +110,9 @@ fun MapCanvas(
     var pan by remember { mutableStateOf(Offset.Zero) }
     var activeWallStroke by remember { mutableStateOf<List<NormalizedPoint>>(emptyList()) }
 
-    val plan = survey.floorPlan
-    val planKey = plan?.fileName ?: "none"
+    val activeFloor = survey.activeFloor()
+    val plan = activeFloor.floorPlan
+    val planKey = "${survey.selectedFloorId}:${plan?.fileName}"
     val planWidth = floorPlan?.width ?: 1
     val planHeight = floorPlan?.height ?: 1
     LaunchedEffect(planKey) {
@@ -213,7 +220,7 @@ fun MapCanvas(
                 nativeCanvas.drawBitmap(heatmap.asAndroidBitmap(), null, target, bitmapPaint)
             }
 
-            for (stroke in survey.wallStrokes) {
+            for (stroke in activeFloor.wallStrokes) {
                 drawWallStroke(
                     points = stroke,
                     geometry = currentGeometry,
@@ -230,7 +237,7 @@ fun MapCanvas(
                 )
             }
 
-            val ordered = survey.points.sortedBy { it.order }
+            val ordered = activeFloor.points.sortedBy { it.order }
             val screenPoints = ordered.map { currentGeometry.screen(it.x, it.y) }
             if (screenPoints.size > 1) {
                 val path = Path().apply {
@@ -283,6 +290,14 @@ fun MapCanvas(
                 }
             }
 
+            if (tab == AppTab.Survey && gpsEnabled) {
+                drawGpsOverlay(
+                    trail = gpsTrail,
+                    fix = gpsFix,
+                    geometry = currentGeometry
+                )
+            }
+
             if (tab == AppTab.Survey && !wallDrawingEnabled && pendingPoint != null) {
                 val marker = currentGeometry.screen(pendingPoint.x, pendingPoint.y)
                 drawCircle(color = Color.White.copy(alpha = 0.95f), radius = 12.dp.toPx(), center = marker)
@@ -304,6 +319,52 @@ fun MapCanvas(
             )
         }
     }
+}
+
+private fun DrawScope.drawGpsOverlay(
+    trail: List<NormalizedPoint>,
+    fix: GpsFix?,
+    geometry: MapGeometry
+) {
+    if (trail.size > 1) {
+        val path = Path().apply {
+            val first = geometry.screen(trail[0].x, trail[0].y)
+            moveTo(first.x, first.y)
+            for (index in 1 until trail.size) {
+                val next = geometry.screen(trail[index].x, trail[index].y)
+                lineTo(next.x, next.y)
+            }
+        }
+        drawPath(
+            path = path,
+            color = Color(0xFF1565C0).copy(alpha = 0.55f),
+            style = Stroke(
+                width = 2.5.dp.toPx(),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
+    }
+    if (fix == null) return
+    val center = geometry.screen(fix.x, fix.y)
+    if (fix.accuracyMeters > 0f) {
+        val accuracyRadius = (
+            (fix.accuracyMeters / GPS_PLAN_WIDTH_METERS) * geometry.width
+            ).coerceIn(10.dp.toPx(), geometry.width * 0.45f)
+        drawCircle(
+            color = Color(0xFF1565C0).copy(alpha = 0.10f),
+            radius = accuracyRadius,
+            center = center
+        )
+        drawCircle(
+            color = Color(0xFF1565C0).copy(alpha = 0.35f),
+            radius = accuracyRadius,
+            center = center,
+            style = Stroke(width = 1.5.dp.toPx())
+        )
+    }
+    drawCircle(color = Color.White, radius = 9.dp.toPx(), center = center)
+    drawCircle(color = Color(0xFF1565C0), radius = 6.dp.toPx(), center = center)
 }
 
 private fun DrawScope.drawWallStroke(
