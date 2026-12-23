@@ -1,0 +1,480 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
+package com.roundsalmon4.heatmap.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.roundsalmon4.heatmap.AppTab
+import com.roundsalmon4.heatmap.MainUiState
+import com.roundsalmon4.heatmap.MainViewModel
+import com.roundsalmon4.heatmap.heatmap.HeatmapEngine
+import com.roundsalmon4.heatmap.heatmap.HeatmapPalette
+import com.roundsalmon4.heatmap.model.BandFilter
+import kotlin.math.roundToInt
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HeatmapApp(viewModel: MainViewModel) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val logLines by viewModel.logLines.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var showLogs by remember { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            viewModel.measureAtPending()
+        } else {
+            viewModel.onPermissionDenied()
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importFloorPlan(uri)
+    }
+
+    LaunchedEffect(state.snackbarMessage) {
+        val message = state.snackbarMessage
+        if (message != null) {
+            snackbarHostState.showSnackbar(message)
+            viewModel.consumeSnackbar()
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = "Heatmap",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                actions = {
+                    TextButton(onClick = {
+                        importLauncher.launch(arrayOf("image/*", "application/pdf"))
+                    }) {
+                        Text("Import")
+                    }
+                    TextButton(onClick = viewModel::loadDemo) {
+                        Text("Demo")
+                    }
+                    TextButton(onClick = { showLogs = true }) {
+                        Text("Logs")
+                    }
+                }
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        containerColor = MaterialTheme.colorScheme.background
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            TabRow(selectedTabIndex = if (state.selectedTab == AppTab.Heatmap) 0 else 1) {
+                Tab(
+                    selected = state.selectedTab == AppTab.Heatmap,
+                    onClick = { viewModel.selectTab(AppTab.Heatmap) },
+                    text = { Text("Heatmap") }
+                )
+                Tab(
+                    selected = state.selectedTab == AppTab.Survey,
+                    onClick = { viewModel.selectTab(AppTab.Survey) },
+                    text = { Text("Survey") }
+                )
+            }
+            Box(modifier = Modifier.fillMaxSize()) {
+                MapCanvas(
+                    floorPlan = state.floorPlanImage,
+                    heatmap = state.heatmapImage,
+                    survey = state.survey,
+                    pendingPoint = state.pendingPoint,
+                    tab = state.selectedTab,
+                    isBusy = state.isBusy,
+                    onTap = viewModel::onMapTap,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                if (state.heatmapBuilding) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.TopCenter)
+                    )
+                }
+
+                SurveyBadge(
+                    state = state,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                )
+
+                ControlsPanel(
+                    state = state,
+                    viewModel = viewModel,
+                    onMeasureClick = {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.ACCESS_FINE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            viewModel.measureAtPending()
+                        } else {
+                            permissionLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                    Manifest.permission.ACCESS_COARSE_LOCATION
+                                )
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                )
+            }
+        }
+    }
+
+    if (showLogs) {
+        LogViewerDialog(
+            lines = logLines,
+            onDismiss = { showLogs = false }
+        )
+    }
+}
+
+@Composable
+private fun SurveyBadge(state: MainUiState, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+        tonalElevation = 2.dp
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+            Text(
+                text = state.survey.name,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${state.survey.points.size} survey points",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun ControlsPanel(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    onMeasureClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.padding(8.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
+        tonalElevation = 4.dp,
+        shadowElevation = 6.dp
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            if (state.selectedTab == AppTab.Heatmap) {
+                HeatmapControls(state = state, viewModel = viewModel)
+            } else {
+                SurveyControls(
+                    state = state,
+                    viewModel = viewModel,
+                    onMeasureClick = onMeasureClick
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeatmapControls(state: MainUiState, viewModel: MainViewModel) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ControlLabel("Network")
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (state.availableSsids.isEmpty()) {
+                Text(
+                    text = "No networks yet",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                for (ssid in state.availableSsids) {
+                    FilterChip(
+                        selected = ssid == state.survey.selectedSsid,
+                        onClick = { viewModel.setSelectedSsid(ssid) },
+                        label = {
+                            Text(
+                                text = ssid,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ControlLabel("Band")
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            for (filter in BandFilter.values()) {
+                FilterChip(
+                    selected = state.survey.bandFilter == filter,
+                    onClick = { viewModel.setBandFilter(filter) },
+                    label = { Text(filter.label) }
+                )
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ControlLabel("Radius")
+        Slider(
+            value = state.radiusFraction,
+            onValueChange = viewModel::setRadiusFraction,
+            onValueChangeFinished = viewModel::commitRadius,
+            valueRange = MainViewModel.MIN_RADIUS..MainViewModel.MAX_RADIUS,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 6.dp)
+        )
+        Text(
+            text = "${(state.radiusFraction * 100f).roundToInt()}%",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(38.dp),
+            textAlign = TextAlign.End
+        )
+    }
+
+    val ssid = state.survey.selectedSsid
+    val sampleCount = HeatmapEngine.samplesFor(
+        state.survey,
+        ssid,
+        state.effectiveBandFilter
+    ).size
+    if (ssid == null || sampleCount == 0) {
+        Text(
+            text = "No heatmap data for this selection. Capture points in Survey, load Demo, or change the band filter.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp)
+        )
+    } else {
+        LegendBar(sampleCount = sampleCount)
+    }
+}
+
+@Composable
+private fun SurveyControls(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    onMeasureClick: () -> Unit
+) {
+    Text(
+        text = state.statusMessage,
+        style = MaterialTheme.typography.bodyMedium,
+        maxLines = 3,
+        overflow = TextOverflow.Ellipsis
+    )
+    Spacer(modifier = Modifier.height(10.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Button(
+            onClick = onMeasureClick,
+            enabled = state.pendingPoint != null && !state.isBusy,
+            modifier = Modifier.weight(1f)
+        ) {
+            if (state.isScanning) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+            Text(if (state.isScanning) "Scanning..." else "Measure here")
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        OutlinedButton(
+            onClick = viewModel::removeLastPoint,
+            enabled = state.survey.points.isNotEmpty() && !state.isBusy
+        ) {
+            Text("Remove last")
+        }
+    }
+    Text(
+        text = "Tap the plan to place the orange marker. Double-tap the plan to reset zoom. Real captures need Wi-Fi on, Location on, and location permission.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 8.dp)
+    )
+}
+
+@Composable
+private fun ControlLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.width(58.dp)
+    )
+}
+
+@Composable
+private fun LegendBar(sampleCount: Int) {
+    val colors = HeatmapPalette.legendArgb().map { Color(it) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "${HeatmapPalette.minDbm.roundToInt()} dBm",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.width(58.dp)
+            )
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(12.dp)
+                    .padding(horizontal = 4.dp)
+            ) {
+                drawRoundRect(
+                    brush = Brush.horizontalGradient(colors = colors),
+                    cornerRadius = CornerRadius(size.height / 2f, size.height / 2f)
+                )
+            }
+            Text(
+                text = "${HeatmapPalette.maxDbm.roundToInt()} dBm",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.width(58.dp),
+                textAlign = TextAlign.End
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Weak",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF1E88E5)
+            )
+            Text(
+                text = "$sampleCount plotted samples",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "Strong",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFFC62828)
+            )
+        }
+    }
+}
