@@ -59,11 +59,14 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.roundsalmon4.heatmap.AppTab
+import com.roundsalmon4.heatmap.GpsCountdownState
 import com.roundsalmon4.heatmap.MainUiState
 import com.roundsalmon4.heatmap.MainViewModel
 import com.roundsalmon4.heatmap.heatmap.HeatmapEngine
 import com.roundsalmon4.heatmap.heatmap.HeatmapPalette
 import com.roundsalmon4.heatmap.model.BandFilter
+import com.roundsalmon4.heatmap.model.FloorData
+import com.roundsalmon4.heatmap.model.PlanObjectType
 import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.hasBand
 import kotlin.math.roundToInt
@@ -191,6 +194,7 @@ fun HeatmapApp(viewModel: MainViewModel) {
                     tab = state.selectedTab,
                     isBusy = state.isBusy,
                     wallDrawingEnabled = state.selectedTab == AppTab.Survey && state.wallDrawingEnabled,
+                    selectedObjectId = if (state.selectedTab == AppTab.Survey) state.selectedObjectId else null,
                     gpsEnabled = state.selectedTab == AppTab.Survey && state.gpsEnabled,
                     gpsFix = state.gpsFix,
                     gpsTrail = state.gpsTrail,
@@ -213,6 +217,19 @@ fun HeatmapApp(viewModel: MainViewModel) {
                         .align(Alignment.TopStart)
                         .padding(10.dp)
                 )
+
+                if (state.selectedTab == AppTab.Survey) {
+                    val countdown = state.gpsCountdown
+                    if (countdown != null) {
+                        GpsCountdownCard(
+                            countdown = countdown,
+                            onCancel = { viewModel.cancelGpsPlacementCountdown() },
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 74.dp, start = 12.dp, end = 12.dp)
+                        )
+                    }
+                }
 
                 ControlsPanel(
                     state = state,
@@ -291,6 +308,48 @@ private fun SurveyBadge(state: MainUiState, modifier: Modifier = Modifier) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+@Composable
+private fun GpsCountdownCard(
+    countdown: GpsCountdownState,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "Stand still",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+            Text(
+                text = countdown.remainingSeconds.toString(),
+                style = MaterialTheme.typography.displayMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+            Text(
+                text = countdown.detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                textAlign = TextAlign.Center
+            )
+            TextButton(onClick = onCancel) {
+                Text("Cancel")
+            }
         }
     }
 }
@@ -476,13 +535,15 @@ private fun SurveyControls(
     val isCustomPlan = activeFloor.floorPlan?.isCustom == true
     if (isCustomPlan) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             FilterChip(
-                selected = !state.wallDrawingEnabled,
-                onClick = { viewModel.setWallDrawing(false) },
+                selected = !state.wallDrawingEnabled && state.objectTool == null,
+                onClick = viewModel::setPointMode,
                 enabled = !state.isBusy,
                 label = { Text("Place points") }
             )
@@ -492,16 +553,18 @@ private fun SurveyControls(
                 enabled = !state.isBusy,
                 label = { Text("Draw walls") }
             )
-            Spacer(modifier = Modifier.weight(1f))
-            if (state.wallDrawingEnabled) {
-                OutlinedButton(
-                    onClick = viewModel::undoLastWallStroke,
-                    enabled = activeFloor.wallStrokes.isNotEmpty() && !state.isBusy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text("Undo wall")
-                }
+            for (type in PlanObjectType.values()) {
+                FilterChip(
+                    selected = state.objectTool == type,
+                    onClick = { viewModel.setObjectTool(type) },
+                    enabled = !state.isBusy,
+                    label = { Text(type.label) }
+                )
             }
+        }
+        if (state.objectTool != null) {
+            Spacer(modifier = Modifier.height(4.dp))
+            ObjectControls(state = state, viewModel = viewModel, activeFloor = activeFloor)
         }
         Spacer(modifier = Modifier.height(4.dp))
         GpsControls(state = state, viewModel = viewModel, onGpsClick = onGpsClick)
@@ -527,8 +590,16 @@ private fun SurveyControls(
                 modifier = Modifier.weight(1f)
             )
             TextButton(
+                onClick = viewModel::undoLastWallStroke,
+                enabled = activeFloor.wallStrokes.isNotEmpty() && !state.isBusy,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text("Undo wall")
+            }
+            TextButton(
                 onClick = viewModel::clearWallStrokes,
-                enabled = activeFloor.wallStrokes.isNotEmpty() && !state.isBusy
+                enabled = activeFloor.wallStrokes.isNotEmpty() && !state.isBusy,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Text("Clear walls")
             }
@@ -572,49 +643,118 @@ private fun SurveyControls(
 }
 
 @Composable
+private fun ObjectControls(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    activeFloor: FloorData
+) {
+    val selected = activeFloor.objects.firstOrNull { it.id == state.selectedObjectId }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = if (selected != null) {
+                "${selected.type.label} selected on ${activeFloor.name}. Use Smaller or Larger to resize it."
+            } else {
+                "Tap the plan to place a ${state.objectTool?.label ?: "object"}. Tap an existing object to select it."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (selected != null) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { viewModel.resizeSelectedObject(0.8f) },
+                    enabled = !state.isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Smaller")
+                }
+                OutlinedButton(
+                    onClick = { viewModel.resizeSelectedObject(1.25f) },
+                    enabled = !state.isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Larger")
+                }
+                OutlinedButton(
+                    onClick = viewModel::removeSelectedObject,
+                    enabled = !state.isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Remove")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun GpsControls(
     state: MainUiState,
     viewModel: MainViewModel,
     onGpsClick: () -> Unit
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        OutlinedButton(
-            onClick = onGpsClick,
-            enabled = !state.isBusy,
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(if (state.gpsEnabled) "Stop GPS" else "Use GPS")
-        }
-        if (state.gpsEnabled) {
             OutlinedButton(
-                onClick = viewModel::reanchorGps,
-                enabled = state.gpsFix != null && !state.isBusy,
+                onClick = onGpsClick,
+                enabled = !state.isBusy,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                Text("Re-anchor")
+                Text(if (state.gpsEnabled) "Stop GPS" else "Use GPS")
+            }
+            if (state.gpsEnabled) {
+                OutlinedButton(
+                    onClick = viewModel::reanchorGps,
+                    enabled = state.gpsFix != null && !state.isBusy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text("Re-anchor")
+                }
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            val fix = state.gpsFix
+            if (state.gpsEnabled && fix != null) {
+                Text(
+                    text = "GPS +/-${fix.accuracyMeters.roundToInt()} m",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
-        Spacer(modifier = Modifier.weight(1f))
-        val fix = state.gpsFix
-        if (state.gpsEnabled && fix != null) {
+        if (state.gpsEnabled && !state.wallDrawingEnabled && state.objectTool == null) {
+            val countdown = state.gpsCountdown
+            Spacer(modifier = Modifier.height(6.dp))
+            Button(
+                onClick = viewModel::startGpsPlacementCountdown,
+                enabled = state.gpsFix != null && !state.isBusy && countdown == null,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    if (countdown != null) {
+                        "Stand still ${countdown.remainingSeconds}s"
+                    } else {
+                        "Place point with GPS"
+                    }
+                )
+            }
+        }
+        if (state.gpsStatus.isNotBlank()) {
             Text(
-                text = "GPS +/-${fix.accuracyMeters.roundToInt()} m",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = state.gpsStatus,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp)
             )
         }
-    }
-    if (state.gpsStatus.isNotBlank()) {
-        Text(
-            text = state.gpsStatus,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 2.dp)
-        )
     }
 }
 

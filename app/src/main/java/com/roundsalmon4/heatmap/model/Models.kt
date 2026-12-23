@@ -64,13 +64,32 @@ data class FloorPlan(
 const val GPS_PLAN_WIDTH_METERS = 28f
 
 @Serializable
+enum class PlanObjectType(val label: String) {
+    Room("Room"),
+    Wall("Wall"),
+    Door("Door"),
+    Window("Window")
+}
+
+@Serializable
+data class PlanObject(
+    val id: String,
+    val type: PlanObjectType,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float
+)
+
+@Serializable
 data class FloorData(
     val id: String = "floor-1",
     val name: String = "Floor 1",
     val floorPlan: FloorPlan? = null,
     val points: List<SamplePoint> = emptyList(),
     val wallStrokes: List<List<NormalizedPoint>> = emptyList(),
-    val radiusFraction: Float? = null
+    val radiusFraction: Float? = null,
+    val objects: List<PlanObject> = emptyList()
 )
 
 @Serializable

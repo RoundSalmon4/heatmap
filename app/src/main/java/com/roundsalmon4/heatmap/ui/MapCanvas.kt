@@ -24,7 +24,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
@@ -43,6 +45,8 @@ import com.roundsalmon4.heatmap.AppTab
 import com.roundsalmon4.heatmap.model.GPS_PLAN_WIDTH_METERS
 import com.roundsalmon4.heatmap.model.GpsFix
 import com.roundsalmon4.heatmap.model.NormalizedPoint
+import com.roundsalmon4.heatmap.model.PlanObject
+import com.roundsalmon4.heatmap.model.PlanObjectType
 import com.roundsalmon4.heatmap.model.Survey
 import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.bestRssiFor
@@ -98,6 +102,7 @@ fun MapCanvas(
     tab: AppTab,
     isBusy: Boolean,
     wallDrawingEnabled: Boolean,
+    selectedObjectId: String?,
     gpsEnabled: Boolean,
     gpsFix: GpsFix?,
     gpsTrail: List<NormalizedPoint>,
@@ -112,14 +117,15 @@ fun MapCanvas(
 
     val activeFloor = survey.activeFloor()
     val plan = activeFloor.floorPlan
-    val planKey = "${survey.selectedFloorId}:${plan?.fileName}"
+    val planKey = "${survey.selectedFloorId}:${plan?.fileName}:${plan?.widthPx}x${plan?.heightPx}:${plan?.widthMeters}"
     val planWidth = floorPlan?.width ?: 1
     val planHeight = floorPlan?.height ?: 1
     LaunchedEffect(planKey) {
         zoom = 1f
         pan = Offset.Zero
+        activeWallStroke = emptyList()
     }
-    LaunchedEffect(planKey, wallDrawingEnabled) {
+    LaunchedEffect(wallDrawingEnabled) {
         if (!wallDrawingEnabled) activeWallStroke = emptyList()
     }
 
@@ -219,6 +225,12 @@ fun MapCanvas(
             if (tab == AppTab.Heatmap && heatmap != null) {
                 nativeCanvas.drawBitmap(heatmap.asAndroidBitmap(), null, target, bitmapPaint)
             }
+
+            drawPlanObjects(
+                objects = activeFloor.objects,
+                selectedObjectId = if (tab == AppTab.Survey) selectedObjectId else null,
+                geometry = currentGeometry
+            )
 
             for (stroke in activeFloor.wallStrokes) {
                 drawWallStroke(
@@ -326,6 +338,114 @@ fun MapCanvas(
                 text = "Loading floor plan...",
                 color = Color(0xFF42505C),
                 modifier = Modifier.align(Alignment.Center)
+            )
+        }
+    }
+}
+
+private fun DrawScope.drawPlanObjects(
+    objects: List<PlanObject>,
+    selectedObjectId: String?,
+    geometry: MapGeometry
+) {
+    if (objects.isEmpty()) return
+    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        color = android.graphics.Color.rgb(38, 50, 56)
+    }
+    for (obj in objects) {
+        val center = geometry.screen(obj.x, obj.y)
+        val width = (obj.width * geometry.width).coerceAtLeast(2f)
+        val height = (obj.height * geometry.height).coerceAtLeast(2f)
+        val topLeft = Offset(center.x - width / 2f, center.y - height / 2f)
+        val size = Size(width, height)
+        val strokeWidth = (if (obj.id == selectedObjectId) 2.8.dp else 1.8.dp).toPx()
+        when (obj.type) {
+            PlanObjectType.Room -> {
+                drawRect(
+                    color = Color(0xFFBBDEFB).copy(alpha = 0.45f),
+                    topLeft = topLeft,
+                    size = size
+                )
+                drawRect(
+                    color = Color(0xFF37474F),
+                    topLeft = topLeft,
+                    size = size,
+                    style = Stroke(strokeWidth)
+                )
+            }
+            PlanObjectType.Wall -> {
+                drawRoundRect(
+                    color = Color(0xFF4A4F57),
+                    topLeft = topLeft,
+                    size = size,
+                    cornerRadius = CornerRadius(
+                        minOf(width, height) / 2f,
+                        minOf(width, height) / 2f
+                    )
+                )
+            }
+            PlanObjectType.Door -> {
+                drawRect(color = Color(0xFFFFE0B2), topLeft = topLeft, size = size)
+                drawRect(
+                    color = Color(0xFFE65100),
+                    topLeft = topLeft,
+                    size = size,
+                    style = Stroke(strokeWidth)
+                )
+                val inset = minOf(width, height) * 0.25f
+                drawLine(
+                    color = Color(0xFFE65100),
+                    start = Offset(topLeft.x + inset, topLeft.y + inset),
+                    end = Offset(topLeft.x + inset, topLeft.y + height - inset),
+                    strokeWidth = 1.5.dp.toPx()
+                )
+            }
+            PlanObjectType.Window -> {
+                drawRect(color = Color(0xFFB3E5FC), topLeft = topLeft, size = size)
+                drawRect(
+                    color = Color(0xFF0277BD),
+                    topLeft = topLeft,
+                    size = size,
+                    style = Stroke(strokeWidth)
+                )
+                if (height > 6.dp.toPx()) {
+                    drawLine(
+                        color = Color(0xFF0277BD),
+                        start = Offset(topLeft.x + 1.5.dp.toPx(), center.y),
+                        end = Offset(topLeft.x + width - 1.5.dp.toPx(), center.y),
+                        strokeWidth = 1.2.dp.toPx()
+                    )
+                }
+            }
+        }
+        val label = obj.type.label
+        val showLabel = obj.type == PlanObjectType.Room || obj.id == selectedObjectId
+        if (showLabel) {
+            textPaint.textSize = if (obj.type == PlanObjectType.Room) 10.sp.toPx() else 8.sp.toPx()
+            if (width >= textPaint.measureText(label) + 10.dp.toPx() &&
+                height >= textPaint.textSize + 7.dp.toPx()
+            ) {
+                val baseline = center.y - (textPaint.ascent() + textPaint.descent()) / 2f
+                drawContext.canvas.nativeCanvas.drawText(label, center.x, baseline, textPaint)
+            }
+        }
+        if (obj.id == selectedObjectId) {
+            val pad = 4.dp.toPx()
+            val highlightTopLeft = Offset(topLeft.x - pad, topLeft.y - pad)
+            val highlightSize = Size(width + pad * 2f, height + pad * 2f)
+            drawRect(
+                color = Color.White,
+                topLeft = highlightTopLeft,
+                size = highlightSize,
+                style = Stroke(width = 5.dp.toPx())
+            )
+            drawRect(
+                color = Color(0xFF1565C0),
+                topLeft = highlightTopLeft,
+                size = highlightSize,
+                style = Stroke(width = 2.5.dp.toPx())
             )
         }
     }

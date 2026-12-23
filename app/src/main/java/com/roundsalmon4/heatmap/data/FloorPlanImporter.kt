@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.DashPathEffect
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
@@ -123,11 +122,15 @@ class FloorPlanImporter(
         }
     }
 
-    fun prepareCustomFloorPlan(): Bitmap? {
-        val target = store.floorPlanFile(CUSTOM_PLAN_FILE_NAME)
+    fun prepareCustomFloorPlan(
+        fileName: String = CUSTOM_PLAN_FILE_NAME,
+        widthPx: Int = CUSTOM_PLAN_WIDTH,
+        heightPx: Int = CUSTOM_PLAN_HEIGHT
+    ): Bitmap? {
+        val target = store.floorPlanFile(fileName)
         return try {
             if (!target.isFile) {
-                val bitmap = buildCustomPlanBitmap()
+                val bitmap = buildCustomPlanBitmap(widthPx, heightPx)
                 FileOutputStream(target).use { out ->
                     if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
                         throw IllegalStateException("Could not write custom floor plan")
@@ -156,9 +159,30 @@ class FloorPlanImporter(
         }
     }
 
-    private fun buildCustomPlanBitmap(): Bitmap {
-        val width = CUSTOM_PLAN_WIDTH
-        val height = CUSTOM_PLAN_HEIGHT
+    fun rebuildCustomFloorPlan(fileName: String, widthPx: Int, heightPx: Int): Bitmap? {
+        val target = store.floorPlanFile(fileName)
+        return try {
+            val bitmap = buildCustomPlanBitmap(widthPx, heightPx)
+            FileOutputStream(target).use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw IllegalStateException("Could not write enlarged custom floor plan")
+                }
+            }
+            AppLog.i(
+                "FloorPlanImporter",
+                "Rebuilt custom floor plan size=${bitmap.width}x${bitmap.height} file=${target.name}"
+            )
+            bitmap
+        } catch (t: Throwable) {
+            AppLog.e("FloorPlanImporter", "Could not rebuild custom floor plan", t)
+            null
+        }
+    }
+
+    private fun buildCustomPlanBitmap(
+        width: Int = CUSTOM_PLAN_WIDTH,
+        height: Int = CUSTOM_PLAN_HEIGHT
+    ): Bitmap {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.drawColor(Color.rgb(247, 244, 238))
@@ -182,13 +206,6 @@ class FloorPlanImporter(
             canvas.drawLine(0f, y.toFloat(), width.toFloat(), y.toFloat(), paint)
             y += 40
         }
-        val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(205, 198, 188)
-            strokeWidth = 4f
-            style = Paint.Style.STROKE
-            pathEffect = DashPathEffect(floatArrayOf(16f, 12f), 0f)
-        }
-        canvas.drawRect(110f, 90f, 1490f, 910f, guidePaint)
         return bitmap
     }
 
