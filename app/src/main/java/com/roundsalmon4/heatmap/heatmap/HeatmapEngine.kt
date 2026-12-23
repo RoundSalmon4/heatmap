@@ -6,6 +6,8 @@ import com.roundsalmon4.heatmap.logging.AppLog
 import com.roundsalmon4.heatmap.model.BandFilter
 import com.roundsalmon4.heatmap.model.Survey
 import com.roundsalmon4.heatmap.model.bestRssiFor
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -54,7 +56,7 @@ object HeatmapPalette {
 
 object HeatmapEngine {
     const val DETECTION_FLOOR_DBM = -95f
-    const val GRID_MAX_DIMENSION = 640
+    const val GRID_MAX_DIMENSION = 448
 
     fun samplesFor(survey: Survey, ssid: String?, bandFilter: BandFilter): List<HeatSample> {
         if (ssid.isNullOrBlank() || survey.points.isEmpty()) return emptyList()
@@ -77,7 +79,7 @@ object HeatmapEngine {
         return (0.85f * sqrt(1.0 / pointCount)).toFloat().coerceIn(0.07f, 0.24f)
     }
 
-    fun render(
+    suspend fun render(
         samples: List<HeatSample>,
         planAspect: Float,
         radiusFraction: Float
@@ -85,58 +87,81 @@ object HeatmapEngine {
         if (samples.isEmpty() || planAspect <= 0f || radiusFraction <= 0f) return null
         val gridWidth = GRID_MAX_DIMENSION
         val gridHeight = (GRID_MAX_DIMENSION * planAspect).roundToInt().coerceAtLeast(1)
-        val radius = radiusFraction.coerceIn(0.03f, 0.45f)
+        val radius = radiusFraction.coerceIn(0.03f, 0.4f)
+        val radiusSq = radius * radius
+        val exactSq = 0.002f * 0.002f
+        val yReach = radius / planAspect
         val startNs = SystemClock.elapsedRealtimeNanos()
         AppLog.i(
             "HeatmapEngine",
             "render start samples=${samples.size} grid=${gridWidth}x$gridHeight radius=$radius aspect=$planAspect"
         )
 
-        val pixels = IntArray(gridWidth * gridHeight)
+        val cellCount = gridWidth * gridHeight
+        val sumWeights = FloatArray(cellCount)
+        val sumValues = FloatArray(cellCount)
+        val nearestSq = FloatArray(cellCount) { Float.MAX_VALUE }
+        val exactValues = FloatArray(cellCount) { Float.NaN }
+
+        for (sample in samples) {
+            currentCoroutineContext().ensureActive()
+            val minCol = ((sample.x - radius) * gridWidth).toInt().coerceIn(0, gridWidth - 1)
+            val maxCol = ((sample.x + radius) * gridWidth).toInt().coerceIn(0, gridWidth - 1)
+            val minRow = ((sample.y - yReach) * gridHeight).toInt().coerceIn(0, gridHeight - 1)
+            val maxRow = ((sample.y + yReach) * gridHeight).toInt().coerceIn(0, gridHeight - 1)
+            for (row in minRow..maxRow) {
+                val ny = (row + 0.5f) / gridHeight
+                val dy = (ny - sample.y) * planAspect
+                val dySq = dy * dy
+                if (dySq >= radiusSq) continue
+                val rowOffset = row * gridWidth
+                for (col in minCol..maxCol) {
+                    val nx = (col + 0.5f) / gridWidth
+                    val dx = nx - sample.x
+                    val distSq = dx * dx + dySq
+                    if (distSq >= radiusSq) continue
+                    val index = rowOffset + col
+                    if (distSq < exactSq) {
+                        exactValues[index] = sample.rssiDbm
+                        nearestSq[index] = 0f
+                        continue
+                    }
+                    if (distSq < nearestSq[index]) nearestSq[index] = distSq
+                    val uSq = distSq / radiusSq
+                    val window = 1f - uSq
+                    val weight = (window * window) / (distSq + 0.0004f)
+                    sumWeights[index] += weight
+                    sumValues[index] += weight * sample.rssiDbm
+                }
+            }
+        }
+
+        val pixels = IntArray(cellCount)
         var colored = 0
         val fadeStart = radius * 0.58f
-
+        val fadeSpan = (radius - fadeStart).coerceAtLeast(0.0001f)
         for (row in 0 until gridHeight) {
-            val ny = (row + 0.5f) / gridHeight
+            if ((row and 7) == 0) currentCoroutineContext().ensureActive()
+            val rowOffset = row * gridWidth
             for (col in 0 until gridWidth) {
-                val nx = (col + 0.5f) / gridWidth
-                var sumWeight = 0f
-                var sumWeightedValue = 0f
-                var nearest = Float.MAX_VALUE
-                var exact = false
-                var exactValue = DETECTION_FLOOR_DBM
-
-                for (sample in samples) {
-                    val dx = nx - sample.x
-                    val dy = (ny - sample.y) * planAspect
-                    if (dx > radius || dx < -radius || dy > radius || dy < -radius) continue
-                    val distance = sqrt(dx * dx + dy * dy)
-                    if (distance >= radius) continue
-                    if (distance < 0.002f) {
-                        exact = true
-                        exactValue = sample.rssiDbm
-                        nearest = 0f
-                        break
-                    }
-                    if (distance < nearest) nearest = distance
-                    val u = distance / radius
-                    val window = 1f - u * u
-                    val weight = (window * window) / (distance * distance + 0.0004f)
-                    sumWeight += weight
-                    sumWeightedValue += weight * sample.rssiDbm
-                }
-
+                val index = rowOffset + col
+                val nearest = nearestSq[index]
                 if (nearest == Float.MAX_VALUE) continue
-                if (sumWeight <= 0f && !exact) continue
-                val value = if (exact) exactValue else sumWeightedValue / sumWeight
-
-                val fade = ((radius - nearest) / (radius - fadeStart)).coerceIn(0f, 1f)
+                val exactValue = exactValues[index]
+                val value = if (!exactValue.isNaN()) {
+                    exactValue
+                } else {
+                    val weight = sumWeights[index]
+                    if (weight <= 0f) continue
+                    sumValues[index] / weight
+                }
+                val nearestDistance = if (nearest == 0f) 0f else sqrt(nearest)
+                val fade = ((radius - nearestDistance) / fadeSpan).coerceIn(0f, 1f)
                 val smooth = fade * fade * (3f - 2f * fade)
                 val alpha = (smooth * 0.74f * 255f).roundToInt().coerceIn(0, 255)
                 if (alpha <= 0) continue
-
                 val color = HeatmapPalette.colorFor(value)
-                pixels[row * gridWidth + col] = (alpha shl 24) or (color and 0x00FFFFFF)
+                pixels[index] = (alpha shl 24) or (color and 0x00FFFFFF)
                 colored++
             }
         }

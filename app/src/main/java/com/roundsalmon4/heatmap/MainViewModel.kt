@@ -19,16 +19,15 @@ import com.roundsalmon4.heatmap.model.NormalizedPoint
 import com.roundsalmon4.heatmap.model.SamplePoint
 import com.roundsalmon4.heatmap.model.Survey
 import com.roundsalmon4.heatmap.model.availableSsids
-import com.roundsalmon4.heatmap.model.hasBand
 import com.roundsalmon4.heatmap.wifi.AndroidWifiScanner
 import com.roundsalmon4.heatmap.wifi.ScanOutcome
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -66,6 +65,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val logLines: StateFlow<List<String>> = AppLog.lines
 
     private var heatmapJob: Job? = null
+    private var heatmapRequestId = 0L
 
     init {
         AppLog.i("MainViewModel", "ViewModel created")
@@ -416,16 +416,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun surveyWithResolvedSelection(survey: Survey): Survey {
         val available = survey.availableSsids()
         val selected = survey.selectedSsid?.takeIf { it in available } ?: available.firstOrNull()
-        val band = if (survey.bandFilter == BandFilter.All || survey.hasBand(survey.bandFilter)) {
-            survey.bandFilter
-        } else {
-            BandFilter.All
-        }
-        return survey.copy(selectedSsid = selected, bandFilter = band)
+        return survey.copy(selectedSsid = selected)
     }
 
     private fun rebuildHeatmap() {
         heatmapJob?.cancel()
+        val requestId = ++heatmapRequestId
         val state = _uiState.value
         val plan = state.survey.floorPlan
         val ssid = state.survey.selectedSsid
@@ -436,21 +432,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(heatmapImage = null, heatmapBuilding = false) }
             AppLog.i(
                 "MainViewModel",
-                "Heatmap cleared plan=${plan != null} samples=${samples.size} ssid=$ssid band=$band"
+                "Heatmap cleared request=$requestId plan=${plan != null} samples=${samples.size} ssid=$ssid band=$band"
             )
             return
         }
+        AppLog.i(
+            "MainViewModel",
+            "Heatmap requested request=$requestId ssid=$ssid band=$band samples=${samples.size} radius=$radius"
+        )
         _uiState.update { it.copy(heatmapBuilding = true) }
         heatmapJob = viewModelScope.launch {
             val started = SystemClock.elapsedRealtime()
-            val bitmap = withContext(Dispatchers.Default) {
-                HeatmapEngine.render(
-                    samples = samples,
-                    planAspect = plan.heightPx.toFloat() / plan.widthPx.coerceAtLeast(1).toFloat(),
-                    radiusFraction = radius
-                )
-            }
-            if (isActive) {
+            try {
+                val bitmap = withContext(Dispatchers.Default) {
+                    HeatmapEngine.render(
+                        samples = samples,
+                        planAspect = plan.heightPx.toFloat() / plan.widthPx.coerceAtLeast(1).toFloat(),
+                        radiusFraction = radius
+                    )
+                }
                 _uiState.update {
                     it.copy(
                         heatmapImage = bitmap?.asImageBitmap(),
@@ -459,8 +459,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 AppLog.i(
                     "MainViewModel",
-                    "Heatmap updated ssid=$ssid band=$band samples=${samples.size} radius=$radius bitmap=${bitmap?.width}x${bitmap?.height} elapsedMs=${SystemClock.elapsedRealtime() - started}"
+                    "Heatmap updated request=$requestId ssid=$ssid band=$band samples=${samples.size} radius=$radius bitmap=${bitmap?.width}x${bitmap?.height} elapsedMs=${SystemClock.elapsedRealtime() - started}"
                 )
+            } catch (cancelled: CancellationException) {
+                AppLog.i(
+                    "MainViewModel",
+                    "Heatmap render superseded request=$requestId afterMs=${SystemClock.elapsedRealtime() - started}"
+                )
+                throw cancelled
             }
         }
     }

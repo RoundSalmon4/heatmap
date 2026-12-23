@@ -63,6 +63,7 @@ import com.roundsalmon4.heatmap.MainViewModel
 import com.roundsalmon4.heatmap.heatmap.HeatmapEngine
 import com.roundsalmon4.heatmap.heatmap.HeatmapPalette
 import com.roundsalmon4.heatmap.model.BandFilter
+import com.roundsalmon4.heatmap.model.hasBand
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -314,10 +315,13 @@ private fun HeatmapControls(state: MainUiState, viewModel: MainViewModel) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             for (filter in BandFilter.values()) {
+                val selected = state.survey.bandFilter == filter
+                val hasData = filter == BandFilter.All || state.survey.hasBand(filter)
                 FilterChip(
-                    selected = state.survey.bandFilter == filter,
+                    selected = selected,
                     onClick = { viewModel.setBandFilter(filter) },
-                    label = { Text(filter.label) }
+                    label = { Text(filter.label) },
+                    enabled = hasData || selected
                 )
             }
         }
