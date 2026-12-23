@@ -24,6 +24,7 @@ import com.roundsalmon4.heatmap.wifi.ScanOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,6 +66,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val logLines: StateFlow<List<String>> = AppLog.lines
 
     private var heatmapJob: Job? = null
+    private var radiusPreviewJob: Job? = null
     private var heatmapRequestId = 0L
 
     init {
@@ -379,12 +381,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 survey = it.survey.copy(radiusFraction = clamped)
             )
         }
-        rebuildHeatmap()
+        radiusPreviewJob?.cancel()
+        radiusPreviewJob = viewModelScope.launch {
+            delay(RADIUS_PREVIEW_DEBOUNCE_MS)
+            val current = _uiState.value
+            AppLog.i(
+                "MainViewModel",
+                "Radius preview render value=${current.radiusFraction} points=${current.survey.points.size}"
+            )
+            rebuildHeatmap()
+        }
     }
 
     fun commitRadius() {
         val state = _uiState.value
+        radiusPreviewJob?.cancel()
+        radiusPreviewJob = null
         AppLog.i("MainViewModel", "Radius committed value=${state.radiusFraction} points=${state.survey.points.size}")
+        rebuildHeatmap()
         persistSurvey(state.survey.copy(radiusFraction = state.radiusFraction))
     }
 
@@ -492,5 +506,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         const val MIN_RADIUS = 0.05f
         const val MAX_RADIUS = 0.32f
+        private const val RADIUS_PREVIEW_DEBOUNCE_MS = 140L
     }
 }

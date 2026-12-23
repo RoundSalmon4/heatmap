@@ -58,6 +58,24 @@ object HeatmapEngine {
     const val DETECTION_FLOOR_DBM = -95f
     const val GRID_MAX_DIMENSION = 448
 
+    private const val COLOR_LUT_MIN_DBM = -100f
+    private const val COLOR_LUT_MAX_DBM = -30f
+    private const val COLOR_LUT_SCALE = 511f / 70f
+    private const val ALPHA_LUT_MAX_INDEX = 511
+    private const val COLOR_LUT_MAX_INDEX = 511
+
+    private val COLOR_LUT: IntArray = IntArray(COLOR_LUT_MAX_INDEX + 1) { index ->
+        val dbm = COLOR_LUT_MIN_DBM + (COLOR_LUT_MAX_DBM - COLOR_LUT_MIN_DBM) * index / COLOR_LUT_MAX_INDEX
+        HeatmapPalette.colorFor(dbm)
+    }
+
+    private val ALPHA_LUT: IntArray = IntArray(ALPHA_LUT_MAX_INDEX + 1) { index ->
+        val normalizedDistance = sqrt(index.toFloat() / ALPHA_LUT_MAX_INDEX)
+        val fade = ((1f - normalizedDistance) / 0.42f).coerceIn(0f, 1f)
+        val smooth = fade * fade * (3f - 2f * fade)
+        (smooth * 0.74f * 255f).roundToInt().coerceIn(0, 255)
+    }
+
     fun samplesFor(survey: Survey, ssid: String?, bandFilter: BandFilter): List<HeatSample> {
         if (ssid.isNullOrBlank() || survey.points.isEmpty()) return emptyList()
         val hasMatchingObservation = survey.points.any { point ->
@@ -138,8 +156,6 @@ object HeatmapEngine {
 
         val pixels = IntArray(cellCount)
         var colored = 0
-        val fadeStart = radius * 0.58f
-        val fadeSpan = (radius - fadeStart).coerceAtLeast(0.0001f)
         for (row in 0 until gridHeight) {
             if ((row and 7) == 0) currentCoroutineContext().ensureActive()
             val rowOffset = row * gridWidth
@@ -155,12 +171,11 @@ object HeatmapEngine {
                     if (weight <= 0f) continue
                     sumValues[index] / weight
                 }
-                val nearestDistance = if (nearest == 0f) 0f else sqrt(nearest)
-                val fade = ((radius - nearestDistance) / fadeSpan).coerceIn(0f, 1f)
-                val smooth = fade * fade * (3f - 2f * fade)
-                val alpha = (smooth * 0.74f * 255f).roundToInt().coerceIn(0, 255)
+                val alphaIndex = ((nearest / radiusSq).coerceIn(0f, 1f) * ALPHA_LUT_MAX_INDEX).toInt()
+                val alpha = ALPHA_LUT[alphaIndex]
                 if (alpha <= 0) continue
-                val color = HeatmapPalette.colorFor(value)
+                val colorIndex = ((value.coerceIn(COLOR_LUT_MIN_DBM, COLOR_LUT_MAX_DBM) - COLOR_LUT_MIN_DBM) * COLOR_LUT_SCALE).toInt().coerceIn(0, COLOR_LUT_MAX_INDEX)
+                val color = COLOR_LUT[colorIndex]
                 pixels[index] = (alpha shl 24) or (color and 0x00FFFFFF)
                 colored++
             }
