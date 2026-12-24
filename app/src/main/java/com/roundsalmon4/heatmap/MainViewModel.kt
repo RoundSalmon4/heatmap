@@ -81,7 +81,8 @@ enum class PlanScaleStep {
 data class PlanScaleState(
     val step: PlanScaleStep = PlanScaleStep.PickFirst,
     val firstPoint: NormalizedPoint? = null,
-    val secondPoint: NormalizedPoint? = null
+    val secondPoint: NormalizedPoint? = null,
+    val verifyOnly: Boolean = false
 )
 
 private data class GpsSample(
@@ -782,7 +783,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         persistSurvey(updated)
     }
 
-    fun startPlanScale() {
+    fun startPlanScale() = beginPlanScale(verifyOnly = false)
+
+    fun startScaleCheck() = beginPlanScale(verifyOnly = true)
+
+    private fun beginPlanScale(verifyOnly: Boolean) {
         val state = _uiState.value
         val active = state.survey.activeFloor()
         val plan = active.floorPlan ?: return
@@ -790,7 +795,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelGpsCountdownJob()
         AppLog.i(
             "MainViewModel",
-            "Plan scale tool started floor=${active.name} currentWidthMeters=${round2(plan.widthMeters)} currentHeightMeters=${round2(plan.planHeightMeters())}"
+            "Plan scale tool started floor=${active.name} verifyOnly=$verifyOnly currentWidthMeters=${round2(plan.widthMeters)} currentHeightMeters=${round2(plan.planHeightMeters())}"
         )
         _uiState.update {
             it.copy(
@@ -799,8 +804,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedObjectId = null,
                 pendingPoint = null,
                 gpsCountdown = null,
-                planScale = PlanScaleState(step = PlanScaleStep.PickFirst),
-                statusMessage = "Scale plan: tap the first point of a known distance on the plan."
+                planScale = PlanScaleState(step = PlanScaleStep.PickFirst, verifyOnly = verifyOnly),
+                statusMessage = if (verifyOnly) {
+                    "Check scale: tap both ends of a second known distance. The plan will not change."
+                } else {
+                    "Scale plan: tap the first point of a known distance on the plan."
+                }
             )
         }
     }
@@ -889,6 +898,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return false
         }
+        if (scaleState.verifyOnly) {
+            val errorPercent = (currentDistance - enteredMeters) / enteredMeters * 100f
+            val absError = abs(errorPercent)
+            AppLog.i(
+                "MainViewModel",
+                "Scale check floor=${active.name} planDistanceMeters=${round2(currentDistance)} enteredMeters=${round2(enteredMeters)} errorPercent=${round2(errorPercent)}"
+            )
+            val verdict = if (absError <= SCALE_CHECK_GOOD_PERCENT) {
+                "Good match."
+            } else {
+                "Off by more than ${SCALE_CHECK_GOOD_PERCENT.roundToInt()}%. Scale the plan again using a longer distance."
+            }
+            _uiState.update {
+                it.copy(
+                    planScale = null,
+                    statusMessage = "Check: plan shows ${formatOneDecimal(currentDistance * METERS_TO_FEET)} ft, you measured ${formatOneDecimal(enteredMeters * METERS_TO_FEET)} ft (${formatOneDecimal(absError)}% off). $verdict"
+                )
+            }
+            return true
+        }
         val ratio = enteredMeters / currentDistance
         val newWidthMeters = plan.widthMeters * ratio
         if (!newWidthMeters.isFinite() ||
@@ -940,15 +969,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun formatOneDecimal(value: Float): String =
         ((value * 10f).roundToInt() / 10f).toString()
 
+    fun setRoomSize(objectId: String, widthMeters: Float, heightMeters: Float): Boolean {
+        val state = _uiState.value
+        val active = state.survey.activeFloor()
+        val plan = active.floorPlan ?: return false
+        if (!plan.isCustom || state.isBusy) return false
+        val target = active.objects.firstOrNull { it.id == objectId } ?: return false
+        if (!widthMeters.isFinite() || !heightMeters.isFinite() || widthMeters <= 0f || heightMeters <= 0f) return false
+        val minDimension = minObjectDimension(target.type)
+        val width = (widthMeters / plan.widthMeters).coerceIn(minDimension, MAX_OBJECT_DIMENSION)
+        val height = (heightMeters / plan.planHeightMeters()).coerceIn(minDimension, MAX_OBJECT_DIMENSION)
+        val resized = target.copy(
+            x = target.x.coerceIn(width / 2f, 1f - width / 2f),
+            y = target.y.coerceIn(height / 2f, 1f - height / 2f),
+            width = width,
+            height = height
+        )
+        val updated = state.survey.updateActiveFloor { floor ->
+            floor.copy(objects = floor.objects.map { if (it.id == resized.id) resized else it })
+        }
+        val label = resized.displayName()
+        val widthFeet = width * plan.widthMeters * METERS_TO_FEET
+        val heightFeet = height * plan.planHeightMeters() * METERS_TO_FEET
+        AppLog.i(
+            "MainViewModel",
+            "Room size set id=${resized.id} name=${resized.name} floor=${active.name} widthFeet=${round2(widthFeet)} heightFeet=${round2(heightFeet)} areaSqFt=${round2(widthFeet * heightFeet)}"
+        )
+        _uiState.update {
+            it.copy(
+                survey = updated,
+                selectedObjectId = resized.id,
+                statusMessage = "$label set to ${formatOneDecimal(widthFeet)} x ${formatOneDecimal(heightFeet)} ft (about ${(widthFeet * heightFeet).roundToInt()} sq ft)."
+            )
+        }
+        persistSurvey(updated)
+        return true
+    }
+
     fun moveObject(objectId: String, point: NormalizedPoint) {
         val state = _uiState.value
         val active = state.survey.activeFloor()
-        if (active.floorPlan?.isCustom != true || state.isBusy) return
+        val plan = active.floorPlan
+        if (plan?.isCustom != true || state.isBusy) return
         val target = active.objects.firstOrNull { it.id == objectId } ?: return
         val halfWidth = target.width / 2f
         val halfHeight = target.height / 2f
-        val x = point.x.coerceIn(halfWidth, 1f - halfWidth)
-        val y = point.y.coerceIn(halfHeight, 1f - halfHeight)
+        val clampedX = point.x.coerceIn(halfWidth, 1f - halfWidth)
+        val clampedY = point.y.coerceIn(halfHeight, 1f - halfHeight)
+        val (snappedX, snappedY) = snapRoomToNeighbors(
+            room = target.copy(x = clampedX, y = clampedY),
+            others = active.objects,
+            plan = plan
+        )
+        val x = snappedX.coerceIn(halfWidth, 1f - halfWidth)
+        val y = snappedY.coerceIn(halfHeight, 1f - halfHeight)
         if (abs(x - target.x) < 0.0005f && abs(y - target.y) < 0.0005f) return
         val moved = target.copy(x = x, y = y)
         val updated = state.survey.updateActiveFloor { floor ->
@@ -957,7 +1031,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val label = moved.displayName()
         AppLog.i(
             "MainViewModel",
-            "Plan object moved type=${moved.type.label} id=${moved.id} name=${moved.name} floor=${active.name} x=${moved.x} y=${moved.y}"
+            "Plan object moved type=${moved.type.label} id=${moved.id} name=${moved.name} floor=${active.name} x=${moved.x} y=${moved.y} snappedX=${x != clampedX} snappedY=${y != clampedY}"
         )
         _uiState.update {
             it.copy(
@@ -1005,6 +1079,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 point.y >= obj.y - halfHeight - padY &&
                 point.y <= obj.y + halfHeight + padY
         }
+    }
+
+    private fun snapRoomToNeighbors(
+        room: PlanObject,
+        others: List<PlanObject>,
+        plan: FloorPlan
+    ): Pair<Float, Float> {
+        val neighbors = others.filter { it.id != room.id && it.type == PlanObjectType.Room }
+        val thresholdX = ROOM_SNAP_METERS / plan.widthMeters.coerceAtLeast(0.01f)
+        val thresholdY = ROOM_SNAP_METERS / plan.planHeightMeters().coerceAtLeast(0.01f)
+        val offsetX = nearestEdgeOffset(
+            center = room.x,
+            half = room.width / 2f,
+            threshold = thresholdX,
+            spans = neighbors.map { it.x - it.width / 2f to it.x + it.width / 2f }
+        )
+        val offsetY = nearestEdgeOffset(
+            center = room.y,
+            half = room.height / 2f,
+            threshold = thresholdY,
+            spans = neighbors.map { it.y - it.height / 2f to it.y + it.height / 2f }
+        )
+        return room.x + offsetX to room.y + offsetY
+    }
+
+    private fun nearestEdgeOffset(
+        center: Float,
+        half: Float,
+        threshold: Float,
+        spans: List<Pair<Float, Float>>
+    ): Float {
+        val start = center - half
+        val end = center + half
+        var best = 0f
+        var bestAbs = Float.MAX_VALUE
+        for ((otherStart, otherEnd) in spans) {
+            for (offset in listOf(otherStart - start, otherEnd - end, otherStart - end, otherEnd - start)) {
+                val absOffset = abs(offset)
+                if (absOffset <= threshold && absOffset < bestAbs) {
+                    best = offset
+                    bestAbs = absOffset
+                }
+            }
+        }
+        return best
     }
 
     private fun defaultObjectSize(type: PlanObjectType): Pair<Float, Float> = when (type) {
@@ -2369,6 +2488,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val MIN_GRID_SQUARE_FEET = 0.25f
         private const val MAX_GRID_SQUARE_FEET = 1000f
         private const val PLAN_SCALE_MIN_DISTANCE_METERS = 0.25f
+        private const val SCALE_CHECK_GOOD_PERCENT = 5f
+        private const val ROOM_SNAP_METERS = 0.6f
         private const val PLAN_SCALE_MIN_WIDTH_METERS = 1f
         private const val PLAN_SCALE_MAX_WIDTH_METERS = 1000f
     }

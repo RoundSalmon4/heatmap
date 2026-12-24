@@ -282,6 +282,7 @@ fun HeatmapApp(viewModel: MainViewModel) {
                             plan = plan,
                             firstPoint = first,
                             secondPoint = second,
+                            verifyOnly = scaleState.verifyOnly,
                             onDismiss = viewModel::cancelPlanScale,
                             onSave = { meters -> viewModel.applyPlanScale(meters) }
                         )
@@ -369,7 +370,7 @@ private fun ScalePlanPanel(
         Column(modifier = Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "Scale floor plan",
+                    text = if (scaleState.verifyOnly) "Check scale" else "Scale floor plan",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
@@ -380,7 +381,11 @@ private fun ScalePlanPanel(
             }
             Text(
                 text = when (scaleState.step) {
-                    PlanScaleStep.PickFirst -> "Tap the first end of a known distance on the plan. A long wall or hallway gives the best result."
+                    PlanScaleStep.PickFirst -> if (scaleState.verifyOnly) {
+                        "Tap both ends of a different known distance, such as another wall. The plan will not change."
+                    } else {
+                        "Tap the first end of a known distance on the plan. A long wall or hallway gives the best result."
+                    }
                     PlanScaleStep.PickSecond -> "Tap the other end of the same distance."
                     PlanScaleStep.EnterDistance -> "Enter the real distance between the two points."
                 },
@@ -411,6 +416,7 @@ private fun PlanScaleDistanceDialog(
     plan: FloorPlan,
     firstPoint: NormalizedPoint,
     secondPoint: NormalizedPoint,
+    verifyOnly: Boolean,
     onDismiss: () -> Unit,
     onSave: (Float) -> Boolean
 ) {
@@ -421,11 +427,15 @@ private fun PlanScaleDistanceDialog(
     val pointsTooClose = currentDistanceMeters < 0.25f
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Known distance") },
+        title = { Text(if (verifyOnly) "Check distance" else "Known distance") },
         text = {
             Column {
                 Text(
-                    text = "Enter the real-world distance between the two points you tapped. A longer wall or hallway gives a better result.",
+                    text = if (verifyOnly) {
+                        "Enter the real distance for this second line. The plan is not changed, and the app reports how far off the current scale is."
+                    } else {
+                        "Enter the real-world distance between the two points you tapped. A longer wall or hallway gives a better result."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -498,7 +508,7 @@ private fun PlanScaleDistanceDialog(
                     }
                 }
             ) {
-                Text("Save")
+                Text(if (verifyOnly) "Check" else "Save")
             }
         },
         dismissButton = {
@@ -757,6 +767,19 @@ private fun SurveyControls(
                 Text("Scale plan")
             }
         }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(
+                onClick = viewModel::startScaleCheck,
+                enabled = !state.isBusy,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Text("Check scale with another distance")
+            }
+        }
     }
     Text(
         text = state.statusMessage,
@@ -849,6 +872,7 @@ private fun ObjectControls(
 ) {
     val selected = activeFloor.objects.firstOrNull { it.id == state.selectedObjectId }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showSizeDialog by remember { mutableStateOf(false) }
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = if (selected != null) {
@@ -883,6 +907,13 @@ private fun ObjectControls(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                OutlinedButton(
+                    onClick = { showSizeDialog = true },
+                    enabled = !state.isBusy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text("Size")
+                }
                 OutlinedButton(
                     onClick = { viewModel.resizeSelectedObject(0.8f) },
                     enabled = !state.isBusy,
@@ -924,6 +955,142 @@ private fun ObjectControls(
             }
         )
     }
+    val plan = activeFloor.floorPlan
+    if (showSizeDialog && selected != null && plan != null) {
+        RoomSizeDialog(
+            plan = plan,
+            currentWidthMeters = selected.width * plan.widthMeters,
+            currentHeightMeters = selected.height * plan.planHeightMeters(),
+            onDismiss = { showSizeDialog = false },
+            onSave = { widthMeters, heightMeters ->
+                val saved = viewModel.setRoomSize(selected.id, widthMeters, heightMeters)
+                if (saved) showSizeDialog = false
+                saved
+            }
+        )
+    }
+}
+
+private fun convertSizeText(text: String, factor: Float): String {
+    val value = text.trim().toFloatOrNull() ?: return text
+    return formatOneDecimal(value * factor)
+}
+
+@Composable
+private fun RoomSizeDialog(
+    plan: FloorPlan,
+    currentWidthMeters: Float,
+    currentHeightMeters: Float,
+    onDismiss: () -> Unit,
+    onSave: (Float, Float) -> Boolean
+) {
+    var widthText by remember(currentWidthMeters) {
+        mutableStateOf(formatOneDecimal(currentWidthMeters * METERS_TO_FEET))
+    }
+    var heightText by remember(currentHeightMeters) {
+        mutableStateOf(formatOneDecimal(currentHeightMeters * METERS_TO_FEET))
+    }
+    var useFeet by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Room size") },
+        text = {
+            Column {
+                Text(
+                    text = "Enter the room's inside width and length from your measurement. The room is resized around its center.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = useFeet,
+                        onClick = {
+                            if (!useFeet) {
+                                widthText = convertSizeText(widthText, METERS_TO_FEET)
+                                heightText = convertSizeText(heightText, METERS_TO_FEET)
+                            }
+                            useFeet = true
+                            error = null
+                        },
+                        label = { Text("Feet") }
+                    )
+                    FilterChip(
+                        selected = !useFeet,
+                        onClick = {
+                            if (useFeet) {
+                                widthText = convertSizeText(widthText, 1f / METERS_TO_FEET)
+                                heightText = convertSizeText(heightText, 1f / METERS_TO_FEET)
+                            }
+                            useFeet = false
+                            error = null
+                        },
+                        label = { Text("Meters") }
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = widthText,
+                    onValueChange = {
+                        widthText = it
+                        error = null
+                    },
+                    label = { Text(if (useFeet) "Width in feet" else "Width in meters") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = heightText,
+                    onValueChange = {
+                        heightText = it
+                        error = null
+                    },
+                    label = { Text(if (useFeet) "Length in feet" else "Length in meters") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                error?.let { message ->
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val width = widthText.trim().toFloatOrNull()
+                    val height = heightText.trim().toFloatOrNull()
+                    if (width == null || height == null || !width.isFinite() || !height.isFinite() ||
+                        width <= 0f || height <= 0f
+                    ) {
+                        error = "Enter both sizes as numbers greater than 0."
+                    } else {
+                        val divisor = if (useFeet) METERS_TO_FEET else 1f
+                        val widthMeters = width / divisor
+                        val heightMeters = height / divisor
+                        if (widthMeters > plan.widthMeters || heightMeters > plan.planHeightMeters()) {
+                            error = "That is larger than the whole plan. Check the sizes or scale the plan first."
+                        } else if (!onSave(widthMeters, heightMeters)) {
+                            error = "Could not set that size."
+                        }
+                    }
+                }
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable
