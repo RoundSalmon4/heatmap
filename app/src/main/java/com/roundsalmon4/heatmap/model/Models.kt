@@ -82,6 +82,19 @@ data class PlanObject(
 )
 
 @Serializable
+data class FloorCalibration(
+    val anchorLat: Double,
+    val anchorLon: Double,
+    val offsetX: Float = 0f,
+    val offsetY: Float = 0f,
+    val rotationDegrees: Float = 0f,
+    val scale: Float = 1f,
+    val referenceCount: Int = 0,
+    val residualMeters: Float = 0f,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
 data class FloorData(
     val id: String = "floor-1",
     val name: String = "Floor 1",
@@ -89,7 +102,8 @@ data class FloorData(
     val points: List<SamplePoint> = emptyList(),
     val wallStrokes: List<List<NormalizedPoint>> = emptyList(),
     val radiusFraction: Float? = null,
-    val objects: List<PlanObject> = emptyList()
+    val objects: List<PlanObject> = emptyList(),
+    val calibration: FloorCalibration? = null
 )
 
 @Serializable

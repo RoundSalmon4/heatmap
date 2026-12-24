@@ -59,6 +59,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.roundsalmon4.heatmap.AppTab
+import com.roundsalmon4.heatmap.CalibrationStep
+import com.roundsalmon4.heatmap.CalibrationWizardState
 import com.roundsalmon4.heatmap.GpsCountdownState
 import com.roundsalmon4.heatmap.MainUiState
 import com.roundsalmon4.heatmap.MainViewModel
@@ -66,6 +68,7 @@ import com.roundsalmon4.heatmap.heatmap.HeatmapEngine
 import com.roundsalmon4.heatmap.heatmap.HeatmapPalette
 import com.roundsalmon4.heatmap.model.BandFilter
 import com.roundsalmon4.heatmap.model.FloorData
+import com.roundsalmon4.heatmap.model.NormalizedPoint
 import com.roundsalmon4.heatmap.model.PlanObjectType
 import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.hasBand
@@ -113,6 +116,27 @@ fun HeatmapApp(viewModel: MainViewModel) {
             viewModel.startGpsAssist()
         } else {
             viewModel.onGpsPermissionDenied()
+        }
+    }
+
+    val onGpsClick: () -> Unit = {
+        if (state.gpsEnabled) {
+            viewModel.stopGpsAssist()
+        } else {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                viewModel.startGpsAssist()
+            } else {
+                gpsPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
+                )
+            }
         }
     }
 
@@ -194,12 +218,20 @@ fun HeatmapApp(viewModel: MainViewModel) {
                     tab = state.selectedTab,
                     isBusy = state.isBusy,
                     wallDrawingEnabled = state.selectedTab == AppTab.Survey && state.wallDrawingEnabled,
+                    objectTool = if (state.selectedTab == AppTab.Survey) state.objectTool else null,
                     selectedObjectId = if (state.selectedTab == AppTab.Survey) state.selectedObjectId else null,
                     gpsEnabled = state.selectedTab == AppTab.Survey && state.gpsEnabled,
                     gpsFix = state.gpsFix,
                     gpsTrail = state.gpsTrail,
+                    calibrationTarget = if (state.selectedTab == AppTab.Survey) state.calibrationWizard?.targetPoint else null,
+                    calibrationPoints = if (state.selectedTab == AppTab.Survey) {
+                        state.calibrationWizard?.references?.map { NormalizedPoint(it.planX, it.planY) } ?: emptyList()
+                    } else {
+                        emptyList()
+                    },
                     onTap = viewModel::onMapTap,
                     onWallStrokeFinished = viewModel::addWallStroke,
+                    onObjectMoved = viewModel::moveObject,
                     modifier = Modifier.fillMaxSize()
                 )
 
@@ -231,49 +263,41 @@ fun HeatmapApp(viewModel: MainViewModel) {
                     }
                 }
 
-                ControlsPanel(
-                    state = state,
-                    viewModel = viewModel,
-                    onMeasureClick = {
-                        val granted = ContextCompat.checkSelfPermission(
-                            context,
-                            Manifest.permission.ACCESS_FINE_LOCATION
-                        ) == PackageManager.PERMISSION_GRANTED
-                        if (granted) {
-                            viewModel.measureAtPending()
-                        } else {
-                            permissionLauncher.launch(
-                                arrayOf(
-                                    Manifest.permission.ACCESS_FINE_LOCATION,
-                                    Manifest.permission.ACCESS_COARSE_LOCATION
-                                )
-                            )
-                        }
-                    },
-                    onGpsClick = {
-                        if (state.gpsEnabled) {
-                            viewModel.stopGpsAssist()
-                        } else {
+                if (state.calibrationWizard != null) {
+                    CalibrationWizardPanel(
+                        state = state,
+                        viewModel = viewModel,
+                        onGpsClick = onGpsClick,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                    )
+                } else {
+                    ControlsPanel(
+                        state = state,
+                        viewModel = viewModel,
+                        onMeasureClick = {
                             val granted = ContextCompat.checkSelfPermission(
                                 context,
                                 Manifest.permission.ACCESS_FINE_LOCATION
                             ) == PackageManager.PERMISSION_GRANTED
                             if (granted) {
-                                viewModel.startGpsAssist()
+                                viewModel.measureAtPending()
                             } else {
-                                gpsPermissionLauncher.launch(
+                                permissionLauncher.launch(
                                     arrayOf(
                                         Manifest.permission.ACCESS_FINE_LOCATION,
                                         Manifest.permission.ACCESS_COARSE_LOCATION
                                     )
                                 )
                             }
-                        }
-                    },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                )
+                        },
+                        onGpsClick = onGpsClick,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                    )
+                }
             }
         }
     }
@@ -351,6 +375,218 @@ private fun GpsCountdownCard(
                 Text("Cancel")
             }
         }
+    }
+}
+
+@Composable
+private fun CalibrationWizardPanel(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    onGpsClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val wizard = state.calibrationWizard ?: return
+    Surface(
+        modifier = modifier.padding(8.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+        tonalElevation = 4.dp,
+        shadowElevation = 6.dp
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "GPS calibration wizard",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                if (wizard.step != CalibrationStep.Complete) {
+                    TextButton(onClick = viewModel::closeCalibrationWizard) {
+                        Text("Cancel")
+                    }
+                }
+            }
+            when (wizard.step) {
+                CalibrationStep.Intro -> CalibrationIntroContent(state, viewModel, onGpsClick)
+                CalibrationStep.PickPoint -> CalibrationPickPointContent(wizard)
+                CalibrationStep.Capturing -> CalibrationCapturingContent(wizard)
+                CalibrationStep.PointCaptured -> CalibrationPointCapturedContent(wizard, viewModel)
+                CalibrationStep.Complete -> CalibrationCompleteContent(wizard, viewModel)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalibrationIntroContent(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    onGpsClick: () -> Unit
+) {
+    val wizard = state.calibrationWizard ?: return
+    Text(
+        text = "I will help GPS line up with this floor plan. You will stand at 2 or more known spots, tap the same spot on the plan, and hold still while I collect GPS. This fixes GPS offset, rotation, and size for this floor.",
+        style = MaterialTheme.typography.bodyMedium
+    )
+    Spacer(modifier = Modifier.height(6.dp))
+    when {
+        !state.gpsEnabled -> {
+            Text(
+                text = "Step 1: turn on GPS. Tap the button below, allow location access, and wait for the blue dot or accuracy readout.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(onClick = onGpsClick) {
+                Text("Turn on GPS")
+            }
+        }
+        state.gpsFix == null -> {
+            Text(
+                text = "Waiting for a GPS location. Stand near a window or outside until a blue dot appears on the plan.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        else -> {
+            val existing = state.survey.activeFloor().calibration
+            if (existing != null) {
+                Text(
+                    text = "This floor already has a saved calibration. Continuing will replace it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+            }
+            Text(
+                text = "GPS is ready. Next, I will ask you to pick two or more spots on the plan.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(onClick = viewModel::calibrationStart) {
+                Text("Start calibration")
+            }
+        }
+    }
+    if (wizard.message.isNotBlank() &&
+        wizard.message != "I will help GPS line up with this floor plan."
+    ) {
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = wizard.message,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error
+        )
+    }
+    if (!state.gpsEnabled && state.gpsStatus.isNotBlank()) {
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = state.gpsStatus,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error
+        )
+    }
+}
+
+@Composable
+private fun CalibrationPickPointContent(wizard: CalibrationWizardState) {
+    Text(
+        text = wizard.message,
+        style = MaterialTheme.typography.bodyMedium
+    )
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(
+        text = "Saved points: ${wizard.references.size}. Use the map above, zoom with two fingers if needed, then tap the exact spot where you are standing.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+@Composable
+private fun CalibrationCapturingContent(wizard: CalibrationWizardState) {
+    Text(
+        text = wizard.message,
+        style = MaterialTheme.typography.bodyMedium
+    )
+    Text(
+        text = wizard.captureRemainingSeconds.toString(),
+        style = MaterialTheme.typography.displayMedium,
+        fontWeight = FontWeight.Bold,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth()
+    )
+    Text(
+        text = "Stay standing on the spot you tapped on the plan. Hold still until the countdown reaches zero.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth()
+    )
+}
+
+@Composable
+private fun CalibrationPointCapturedContent(
+    wizard: CalibrationWizardState,
+    viewModel: MainViewModel
+) {
+    Text(
+        text = wizard.message,
+        style = MaterialTheme.typography.bodyMedium
+    )
+    Spacer(modifier = Modifier.height(8.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        OutlinedButton(
+            onClick = viewModel::calibrationAddAnotherPoint,
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            Text("Add another point")
+        }
+        Button(
+            onClick = viewModel::calibrationFinish,
+            enabled = wizard.references.size >= 2,
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            Text("Finish calibration")
+        }
+    }
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(
+        text = if (wizard.references.size < 2) {
+            "I need at least 2 points. Add another point a few meters away from point 1."
+        } else {
+            "Two points correct shift, rotation, and size. More points help average out GPS noise."
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+@Composable
+private fun CalibrationCompleteContent(
+    wizard: CalibrationWizardState,
+    viewModel: MainViewModel
+) {
+    Text(
+        text = wizard.message,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold
+    )
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(
+        text = wizard.resultSummary,
+        style = MaterialTheme.typography.bodyMedium
+    )
+    Spacer(modifier = Modifier.height(10.dp))
+    Button(onClick = viewModel::closeCalibrationWizard) {
+        Text("Done")
     }
 }
 
@@ -652,9 +888,9 @@ private fun ObjectControls(
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = if (selected != null) {
-                "${selected.type.label} selected on ${activeFloor.name}. Use Smaller or Larger to resize it."
+                "${selected.type.label} selected on ${activeFloor.name}. Drag it to move, or use Smaller and Larger."
             } else {
-                "Tap the plan to place a ${state.objectTool?.label ?: "object"}. Tap an existing object to select it."
+                "Tap the plan to place a ${state.objectTool?.label ?: "object"}. Tap or drag an existing object to select and move it."
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -722,29 +958,68 @@ private fun GpsControls(
             }
             Spacer(modifier = Modifier.weight(1f))
             val fix = state.gpsFix
-            if (state.gpsEnabled && fix != null) {
-                Text(
-                    text = "GPS +/-${fix.accuracyMeters.roundToInt()} m",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            val netAccuracy = state.gpsNetworkAccuracy
+            val floorCalibrated = state.survey.activeFloor().calibration != null
+            Column(horizontalAlignment = Alignment.End) {
+                if (state.gpsEnabled && fix != null) {
+                    Text(
+                        text = "GPS +/-${fix.accuracyMeters.roundToInt()} m",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (state.gpsEnabled && netAccuracy != null) {
+                    Text(
+                        text = "Net +/-${netAccuracy.roundToInt()} m",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (floorCalibrated) {
+                    Text(
+                        text = "Floor calibrated",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         }
-        if (state.gpsEnabled && !state.wallDrawingEnabled && state.objectTool == null) {
+        if (!state.wallDrawingEnabled && state.objectTool == null) {
             val countdown = state.gpsCountdown
             Spacer(modifier = Modifier.height(6.dp))
-            Button(
-                onClick = viewModel::startGpsPlacementCountdown,
-                enabled = state.gpsFix != null && !state.isBusy && countdown == null,
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    if (countdown != null) {
-                        "Stand still ${countdown.remainingSeconds}s"
-                    } else {
-                        "Place point with GPS"
+                if (state.gpsEnabled) {
+                    Button(
+                        onClick = viewModel::startGpsPlacementCountdown,
+                        enabled = state.gpsFix != null && !state.isBusy && countdown == null,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            if (countdown != null) {
+                                "Stand still ${countdown.remainingSeconds}s"
+                            } else {
+                                "Place point with GPS"
+                            }
+                        )
                     }
-                )
+                }
+                OutlinedButton(
+                    onClick = viewModel::openCalibrationWizard,
+                    enabled = !state.isBusy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        if (state.survey.activeFloor().calibration != null) {
+                            "Recalibrate GPS"
+                        } else {
+                            "Calibrate GPS"
+                        }
+                    )
+                }
             }
         }
         if (state.gpsStatus.isNotBlank()) {

@@ -102,18 +102,24 @@ fun MapCanvas(
     tab: AppTab,
     isBusy: Boolean,
     wallDrawingEnabled: Boolean,
+    objectTool: PlanObjectType?,
     selectedObjectId: String?,
     gpsEnabled: Boolean,
     gpsFix: GpsFix?,
     gpsTrail: List<NormalizedPoint>,
+    calibrationTarget: NormalizedPoint?,
+    calibrationPoints: List<NormalizedPoint>,
     onTap: (NormalizedPoint) -> Unit,
     onWallStrokeFinished: (List<NormalizedPoint>) -> Unit,
+    onObjectMoved: (String, NormalizedPoint) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     var activeWallStroke by remember { mutableStateOf<List<NormalizedPoint>>(emptyList()) }
+    var draggingObjectId by remember { mutableStateOf<String?>(null) }
+    var dragPreviewPoint by remember { mutableStateOf<NormalizedPoint?>(null) }
 
     val activeFloor = survey.activeFloor()
     val plan = activeFloor.floorPlan
@@ -124,9 +130,17 @@ fun MapCanvas(
         zoom = 1f
         pan = Offset.Zero
         activeWallStroke = emptyList()
+        draggingObjectId = null
+        dragPreviewPoint = null
     }
     LaunchedEffect(wallDrawingEnabled) {
         if (!wallDrawingEnabled) activeWallStroke = emptyList()
+    }
+    LaunchedEffect(objectTool) {
+        if (objectTool == null) {
+            draggingObjectId = null
+            dragPreviewPoint = null
+        }
     }
 
     val geometry = remember(canvasSize, planWidth, planHeight, zoom, pan) {
@@ -134,6 +148,7 @@ fun MapCanvas(
     }
     val currentOnTap by rememberUpdatedState(onTap)
     val currentOnWallStroke by rememberUpdatedState(onWallStrokeFinished)
+    val currentOnObjectMoved by rememberUpdatedState(onObjectMoved)
     val currentTab by rememberUpdatedState(tab)
     val currentBusy by rememberUpdatedState(isBusy)
 
@@ -142,55 +157,129 @@ fun MapCanvas(
         pan += panChange
     }
 
-    val gestureModifier = if (wallDrawingEnabled) {
-        Modifier.pointerInput(planKey, planWidth, planHeight, canvasSize, zoom, pan, wallDrawingEnabled) {
-            detectDragGestures(
-                onDragStart = { offset ->
-                    val start = geometry?.normalized(offset)
-                    activeWallStroke = if (start != null) listOf(start) else emptyList()
-                },
-                onDrag = { change, _ ->
-                    change.consume()
-                    val point = geometry?.normalized(change.position)
-                    if (point != null) {
-                        val last = activeWallStroke.lastOrNull()
-                        if (last == null) {
-                            activeWallStroke = listOf(point)
-                        } else {
-                            val dx = point.x - last.x
-                            val dy = point.y - last.y
-                            if (dx * dx + dy * dy > WALL_POINT_MIN_DISTANCE * WALL_POINT_MIN_DISTANCE) {
-                                activeWallStroke = activeWallStroke + point
+    val editingObjects = tab == AppTab.Survey && objectTool != null && !wallDrawingEnabled
+    val gestureModifier = when {
+        wallDrawingEnabled -> {
+            Modifier.pointerInput(planKey, planWidth, planHeight, canvasSize, zoom, pan, wallDrawingEnabled) {
+                detectDragGestures(
+                    onDragStart = { offset ->
+                        val start = geometry?.normalized(offset)
+                        activeWallStroke = if (start != null) listOf(start) else emptyList()
+                    },
+                    onDrag = { change, _ ->
+                        change.consume()
+                        val point = geometry?.normalized(change.position)
+                        if (point != null) {
+                            val last = activeWallStroke.lastOrNull()
+                            if (last == null) {
+                                activeWallStroke = listOf(point)
+                            } else {
+                                val dx = point.x - last.x
+                                val dy = point.y - last.y
+                                if (dx * dx + dy * dy > WALL_POINT_MIN_DISTANCE * WALL_POINT_MIN_DISTANCE) {
+                                    activeWallStroke = activeWallStroke + point
+                                }
                             }
                         }
-                    }
-                },
-                onDragEnd = {
-                    val finished = activeWallStroke
-                    activeWallStroke = emptyList()
-                    if (finished.size >= 2) currentOnWallStroke(finished)
-                },
-                onDragCancel = {
-                    activeWallStroke = emptyList()
-                }
-            )
-        }
-    } else {
-        Modifier
-            .pointerInput(planKey, planWidth, planHeight, canvasSize, zoom, pan, tab, isBusy) {
-                detectTapGestures(
-                    onDoubleTap = {
-                        zoom = 1f
-                        pan = Offset.Zero
                     },
-                    onTap = { offset ->
-                        if (currentTab == AppTab.Survey && !currentBusy) {
-                            geometry?.normalized(offset)?.let { currentOnTap(it) }
-                        }
+                    onDragEnd = {
+                        val finished = activeWallStroke
+                        activeWallStroke = emptyList()
+                        if (finished.size >= 2) currentOnWallStroke(finished)
+                    },
+                    onDragCancel = {
+                        activeWallStroke = emptyList()
                     }
                 )
             }
-            .transformable(state = transformState)
+        }
+        editingObjects -> {
+            Modifier
+                .pointerInput(planKey, planWidth, planHeight, canvasSize, zoom, pan, tab, isBusy, editingObjects) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            zoom = 1f
+                            pan = Offset.Zero
+                        },
+                        onTap = { offset ->
+                            if (currentTab == AppTab.Survey && !currentBusy) {
+                                geometry?.normalized(offset)?.let { currentOnTap(it) }
+                            }
+                        }
+                    )
+                }
+                .pointerInput(
+                    planKey,
+                    planWidth,
+                    planHeight,
+                    canvasSize,
+                    zoom,
+                    pan,
+                    editingObjects,
+                    activeFloor.objects
+                ) {
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            if (currentTab == AppTab.Survey && !currentBusy) {
+                                val norm = geometry?.normalized(offset)
+                                val hit = norm?.let { planObjectAtPoint(activeFloor.objects, it) }
+                                if (hit != null) {
+                                    draggingObjectId = hit.id
+                                    dragPreviewPoint = NormalizedPoint(hit.x, hit.y)
+                                }
+                            }
+                        },
+                        onDrag = { change, dragAmount ->
+                            val id = draggingObjectId
+                            val obj = id?.let { objectId ->
+                                activeFloor.objects.firstOrNull { it.id == objectId }
+                            }
+                            val geom = geometry
+                            if (id != null && obj != null && geom != null) {
+                                change.consume()
+                                val current = dragPreviewPoint ?: NormalizedPoint(obj.x, obj.y)
+                                val screen = geom.screen(current.x, current.y)
+                                val nx = (screen.x + dragAmount.x - geom.left) / geom.width
+                                val ny = (screen.y + dragAmount.y - geom.top) / geom.height
+                                val halfWidth = obj.width / 2f
+                                val halfHeight = obj.height / 2f
+                                dragPreviewPoint = NormalizedPoint(
+                                    nx.coerceIn(halfWidth, 1f - halfWidth),
+                                    ny.coerceIn(halfHeight, 1f - halfHeight)
+                                )
+                            }
+                        },
+                        onDragEnd = {
+                            val id = draggingObjectId
+                            val point = dragPreviewPoint
+                            draggingObjectId = null
+                            dragPreviewPoint = null
+                            if (id != null && point != null) currentOnObjectMoved(id, point)
+                        },
+                        onDragCancel = {
+                            draggingObjectId = null
+                            dragPreviewPoint = null
+                        }
+                    )
+                }
+        }
+        else -> {
+            Modifier
+                .pointerInput(planKey, planWidth, planHeight, canvasSize, zoom, pan, tab, isBusy) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            zoom = 1f
+                            pan = Offset.Zero
+                        },
+                        onTap = { offset ->
+                            if (currentTab == AppTab.Survey && !currentBusy) {
+                                geometry?.normalized(offset)?.let { currentOnTap(it) }
+                            }
+                        }
+                    )
+                }
+                .transformable(state = transformState)
+        }
     }
 
     Box(
@@ -226,8 +315,21 @@ fun MapCanvas(
                 nativeCanvas.drawBitmap(heatmap.asAndroidBitmap(), null, target, bitmapPaint)
             }
 
+            val previewPoint = dragPreviewPoint
+            val previewId = draggingObjectId
+            val displayObjects = if (previewId != null && previewPoint != null) {
+                activeFloor.objects.map { obj ->
+                    if (obj.id == previewId) {
+                        obj.copy(x = previewPoint.x, y = previewPoint.y)
+                    } else {
+                        obj
+                    }
+                }
+            } else {
+                activeFloor.objects
+            }
             drawPlanObjects(
-                objects = activeFloor.objects,
+                objects = displayObjects,
                 selectedObjectId = if (tab == AppTab.Survey) selectedObjectId else null,
                 geometry = currentGeometry
             )
@@ -316,6 +418,15 @@ fun MapCanvas(
                 drawGpsOverlay(
                     trail = gpsTrail,
                     fix = gpsFix,
+                    geometry = currentGeometry,
+                    planWidthMeters = plan?.widthMeters ?: GPS_PLAN_WIDTH_METERS
+                )
+            }
+
+            if (tab == AppTab.Survey && (calibrationTarget != null || calibrationPoints.isNotEmpty())) {
+                drawCalibrationOverlay(
+                    target = calibrationTarget,
+                    points = calibrationPoints,
                     geometry = currentGeometry
                 )
             }
@@ -360,11 +471,12 @@ private fun DrawScope.drawPlanObjects(
         val height = (obj.height * geometry.height).coerceAtLeast(2f)
         val topLeft = Offset(center.x - width / 2f, center.y - height / 2f)
         val size = Size(width, height)
-        val strokeWidth = (if (obj.id == selectedObjectId) 2.8.dp else 1.8.dp).toPx()
+        val selected = obj.id == selectedObjectId
+        val strokeWidth = (if (selected) 2.2.dp else 1.6.dp).toPx()
         when (obj.type) {
             PlanObjectType.Room -> {
                 drawRect(
-                    color = Color(0xFFBBDEFB).copy(alpha = 0.45f),
+                    color = Color(0xFFEDF3F8).copy(alpha = 0.78f),
                     topLeft = topLeft,
                     size = size
                 )
@@ -372,58 +484,100 @@ private fun DrawScope.drawPlanObjects(
                     color = Color(0xFF37474F),
                     topLeft = topLeft,
                     size = size,
-                    style = Stroke(strokeWidth)
+                    style = Stroke(width = 3.2.dp.toPx())
                 )
+                val inset = 2.dp.toPx()
+                if (width > inset * 2f + 2f && height > inset * 2f + 2f) {
+                    drawRect(
+                        color = Color(0xFFF7F4EE).copy(alpha = 0.9f),
+                        topLeft = Offset(topLeft.x + inset, topLeft.y + inset),
+                        size = Size(width - inset * 2f, height - inset * 2f),
+                        style = Stroke(width = 1.1.dp.toPx())
+                    )
+                }
             }
             PlanObjectType.Wall -> {
                 drawRoundRect(
-                    color = Color(0xFF4A4F57),
+                    color = Color(0xFF455A64),
                     topLeft = topLeft,
                     size = size,
                     cornerRadius = CornerRadius(
-                        minOf(width, height) / 2f,
-                        minOf(width, height) / 2f
+                        minOf(width, height) * 0.35f,
+                        minOf(width, height) * 0.35f
                     )
                 )
+                if (width > 6.dp.toPx() && height > 3.dp.toPx()) {
+                    drawLine(
+                        color = Color(0xFF90A4AE).copy(alpha = 0.6f),
+                        start = Offset(topLeft.x + 2.dp.toPx(), center.y),
+                        end = Offset(topLeft.x + width - 2.dp.toPx(), center.y),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
             }
             PlanObjectType.Door -> {
-                drawRect(color = Color(0xFFFFE0B2), topLeft = topLeft, size = size)
-                drawRect(
-                    color = Color(0xFFE65100),
-                    topLeft = topLeft,
-                    size = size,
-                    style = Stroke(strokeWidth)
-                )
-                val inset = minOf(width, height) * 0.25f
+                val ink = Color(0xFF6D4C41)
+                val hinge = Offset(topLeft.x, topLeft.y + height)
                 drawLine(
-                    color = Color(0xFFE65100),
-                    start = Offset(topLeft.x + inset, topLeft.y + inset),
-                    end = Offset(topLeft.x + inset, topLeft.y + height - inset),
-                    strokeWidth = 1.5.dp.toPx()
+                    color = ink.copy(alpha = 0.35f),
+                    start = hinge,
+                    end = Offset(topLeft.x + width, hinge.y),
+                    strokeWidth = 1.2.dp.toPx()
                 )
+                drawArc(
+                    color = ink.copy(alpha = 0.85f),
+                    startAngle = 270f,
+                    sweepAngle = 90f,
+                    useCenter = false,
+                    topLeft = Offset(topLeft.x - width, topLeft.y),
+                    size = Size(width * 2f, height * 2f),
+                    style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+                )
+                drawLine(
+                    color = ink,
+                    start = hinge,
+                    end = Offset(topLeft.x, topLeft.y),
+                    strokeWidth = 2.4.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawCircle(color = ink, radius = 2.dp.toPx(), center = hinge)
             }
             PlanObjectType.Window -> {
-                drawRect(color = Color(0xFFB3E5FC), topLeft = topLeft, size = size)
                 drawRect(
-                    color = Color(0xFF0277BD),
+                    color = Color(0xFFE1F5FE).copy(alpha = 0.8f),
+                    topLeft = topLeft,
+                    size = size
+                )
+                drawRect(
+                    color = Color(0xFF37474F),
                     topLeft = topLeft,
                     size = size,
-                    style = Stroke(strokeWidth)
+                    style = Stroke(width = 1.8.dp.toPx())
                 )
-                if (height > 6.dp.toPx()) {
+                val innerLeft = topLeft.x + 1.8.dp.toPx()
+                val innerRight = topLeft.x + width - 1.8.dp.toPx()
+                if (innerRight > innerLeft) {
+                    val glass = Color(0xFF0288D1)
+                    val lineOneY = topLeft.y + height * 0.33f
+                    val lineTwoY = topLeft.y + height * 0.67f
                     drawLine(
-                        color = Color(0xFF0277BD),
-                        start = Offset(topLeft.x + 1.5.dp.toPx(), center.y),
-                        end = Offset(topLeft.x + width - 1.5.dp.toPx(), center.y),
-                        strokeWidth = 1.2.dp.toPx()
+                        color = glass,
+                        start = Offset(innerLeft, lineOneY),
+                        end = Offset(innerRight, lineOneY),
+                        strokeWidth = 1.4.dp.toPx()
+                    )
+                    drawLine(
+                        color = glass,
+                        start = Offset(innerLeft, lineTwoY),
+                        end = Offset(innerRight, lineTwoY),
+                        strokeWidth = 1.4.dp.toPx()
                     )
                 }
             }
         }
-        val label = obj.type.label
-        val showLabel = obj.type == PlanObjectType.Room || obj.id == selectedObjectId
-        if (showLabel) {
-            textPaint.textSize = if (obj.type == PlanObjectType.Room) 10.sp.toPx() else 8.sp.toPx()
+        if (obj.type == PlanObjectType.Room) {
+            val label = obj.type.label
+            textPaint.textSize = 10.sp.toPx()
             if (width >= textPaint.measureText(label) + 10.dp.toPx() &&
                 height >= textPaint.textSize + 7.dp.toPx()
             ) {
@@ -431,8 +585,8 @@ private fun DrawScope.drawPlanObjects(
                 drawContext.canvas.nativeCanvas.drawText(label, center.x, baseline, textPaint)
             }
         }
-        if (obj.id == selectedObjectId) {
-            val pad = 4.dp.toPx()
+        if (selected) {
+            val pad = 5.dp.toPx()
             val highlightTopLeft = Offset(topLeft.x - pad, topLeft.y - pad)
             val highlightSize = Size(width + pad * 2f, height + pad * 2f)
             drawRect(
@@ -445,16 +599,30 @@ private fun DrawScope.drawPlanObjects(
                 color = Color(0xFF1565C0),
                 topLeft = highlightTopLeft,
                 size = highlightSize,
-                style = Stroke(width = 2.5.dp.toPx())
+                style = Stroke(width = 2.dp.toPx())
             )
         }
+    }
+}
+
+private fun planObjectAtPoint(objects: List<PlanObject>, point: NormalizedPoint): PlanObject? {
+    val padX = 0.016f
+    val padY = 0.03f
+    return objects.asReversed().firstOrNull { obj ->
+        val halfWidth = obj.width / 2f
+        val halfHeight = obj.height / 2f
+        point.x >= obj.x - halfWidth - padX &&
+            point.x <= obj.x + halfWidth + padX &&
+            point.y >= obj.y - halfHeight - padY &&
+            point.y <= obj.y + halfHeight + padY
     }
 }
 
 private fun DrawScope.drawGpsOverlay(
     trail: List<NormalizedPoint>,
     fix: GpsFix?,
-    geometry: MapGeometry
+    geometry: MapGeometry,
+    planWidthMeters: Float
 ) {
     if (trail.size > 1) {
         val path = Path().apply {
@@ -479,7 +647,7 @@ private fun DrawScope.drawGpsOverlay(
     val center = geometry.screen(fix.x, fix.y)
     if (fix.accuracyMeters > 0f) {
         val accuracyRadius = (
-            (fix.accuracyMeters / GPS_PLAN_WIDTH_METERS) * geometry.width
+            (fix.accuracyMeters / planWidthMeters.coerceAtLeast(1f)) * geometry.width
             ).coerceIn(10.dp.toPx(), geometry.width * 0.45f)
         drawCircle(
             color = Color(0xFF1565C0).copy(alpha = 0.10f),
@@ -495,6 +663,53 @@ private fun DrawScope.drawGpsOverlay(
     }
     drawCircle(color = Color.White, radius = 9.dp.toPx(), center = center)
     drawCircle(color = Color(0xFF1565C0), radius = 6.dp.toPx(), center = center)
+}
+
+private fun DrawScope.drawCalibrationOverlay(
+    target: NormalizedPoint?,
+    points: List<NormalizedPoint>,
+    geometry: MapGeometry
+) {
+    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        color = android.graphics.Color.WHITE
+        textSize = 9.sp.toPx()
+    }
+    for (index in points.indices) {
+        val center = geometry.screen(points[index].x, points[index].y)
+        drawCircle(color = Color.White, radius = 9.5.dp.toPx(), center = center)
+        drawCircle(color = Color(0xFF2E7D32), radius = 7.5.dp.toPx(), center = center)
+        val label = (index + 1).toString()
+        val baseline = center.y - (textPaint.ascent() + textPaint.descent()) / 2f
+        drawContext.canvas.nativeCanvas.drawText(label, center.x, baseline, textPaint)
+    }
+    if (target != null) {
+        val center = geometry.screen(target.x, target.y)
+        drawCircle(
+            color = Color.White.copy(alpha = 0.85f),
+            radius = 13.dp.toPx(),
+            center = center
+        )
+        drawCircle(
+            color = Color(0xFF2E7D32),
+            radius = 13.dp.toPx(),
+            center = center,
+            style = Stroke(width = 2.5.dp.toPx())
+        )
+        drawLine(
+            color = Color(0xFF2E7D32),
+            start = Offset(center.x - 7.dp.toPx(), center.y),
+            end = Offset(center.x + 7.dp.toPx(), center.y),
+            strokeWidth = 1.8.dp.toPx()
+        )
+        drawLine(
+            color = Color(0xFF2E7D32),
+            start = Offset(center.x, center.y - 7.dp.toPx()),
+            end = Offset(center.x, center.y + 7.dp.toPx()),
+            strokeWidth = 1.8.dp.toPx()
+        )
+    }
 }
 
 private fun DrawScope.drawWallStroke(
