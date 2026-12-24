@@ -24,7 +24,6 @@ import com.roundsalmon4.heatmap.data.SurveyStore
 import com.roundsalmon4.heatmap.heatmap.HeatmapEngine
 import com.roundsalmon4.heatmap.logging.AppLog
 import com.roundsalmon4.heatmap.model.BandFilter
-import com.roundsalmon4.heatmap.model.FloorCalibration
 import com.roundsalmon4.heatmap.model.FloorData
 import com.roundsalmon4.heatmap.model.FloorPlan
 import com.roundsalmon4.heatmap.model.GPS_PLAN_WIDTH_METERS
@@ -37,7 +36,11 @@ import com.roundsalmon4.heatmap.model.Survey
 import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.allPoints
 import com.roundsalmon4.heatmap.model.availableSsids
+import com.roundsalmon4.heatmap.model.displayName
+import com.roundsalmon4.heatmap.model.gridSquareFeet
+import com.roundsalmon4.heatmap.model.planHeightMeters
 import com.roundsalmon4.heatmap.model.updateActiveFloor
+import com.roundsalmon4.heatmap.model.withGridSquareFeet
 import com.roundsalmon4.heatmap.wifi.AndroidWifiScanner
 import com.roundsalmon4.heatmap.wifi.ScanOutcome
 import kotlinx.coroutines.CancellationException
@@ -51,12 +54,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
-import kotlin.math.sin
-import kotlin.math.sqrt
 
 enum class AppTab {
     Heatmap,
@@ -68,32 +68,6 @@ data class GpsCountdownState(
     val totalSeconds: Int,
     val stable: Boolean,
     val detail: String
-)
-
-enum class CalibrationStep {
-    Intro,
-    PickPoint,
-    Capturing,
-    PointCaptured,
-    Complete
-}
-
-data class CalibrationReferencePoint(
-    val planX: Float,
-    val planY: Float,
-    val gpsEastMeters: Float,
-    val gpsNorthMeters: Float,
-    val accuracyMeters: Float
-)
-
-data class CalibrationWizardState(
-    val step: CalibrationStep = CalibrationStep.Intro,
-    val targetPoint: NormalizedPoint? = null,
-    val references: List<CalibrationReferencePoint> = emptyList(),
-    val captureRemainingSeconds: Int = 0,
-    val captureStable: Boolean = false,
-    val message: String = "",
-    val resultSummary: String = ""
 )
 
 private data class GpsSample(
@@ -144,7 +118,6 @@ data class MainUiState(
     val gpsStatus: String = "",
     val gpsCountdown: GpsCountdownState? = null,
     val gpsNetworkAccuracy: Float? = null,
-    val calibrationWizard: CalibrationWizardState? = null,
     val statusMessage: String = "Loading survey...",
     val snackbarMessage: String? = null,
     val availableSsids: List<String> = emptyList(),
@@ -178,8 +151,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var gpsLastJumpLogMs = 0L
     private var gpsLastNetworkLogMs = 0L
     private var gpsLastGpsAccuracyMeters = 5f
-    private var gpsCalOriginEastMeters = 0.0
-    private var gpsCalOriginNorthMeters = 0.0
     private var gpsFilteredEastMeters = 0.0
     private var gpsFilteredNorthMeters = 0.0
     private var gpsLastRawEastMeters = 0.0
@@ -189,7 +160,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var gpsConsecutiveMoveFixes = 0
     private var gpsFollowingMovement = false
     private var gpsCountdownJob: Job? = null
-    private var calibrationJob: Job? = null
     private val gpsStabilitySamples = ArrayDeque<GpsSample>()
 
     init {
@@ -274,7 +244,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 gpsTrail = emptyList(),
                 gpsStatus = "",
                 gpsCountdown = null,
-                calibrationWizard = null,
                 availableSsids = available,
                 effectiveBandFilter = survey.bandFilter,
                 radiusFraction = radius,
@@ -323,8 +292,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         points = emptyList(),
                         wallStrokes = emptyList(),
                         radiusFraction = null,
-                        objects = emptyList(),
-                        calibration = null
+                        objects = emptyList()
                     )
                     val floors = oldSurvey.floors.map { floor ->
                         if (floor.id == activeBefore.id) replacedFloor else floor
@@ -364,8 +332,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             gpsTrail = emptyList(),
                             gpsStatus = "",
                             gpsCountdown = null,
-                            calibrationWizard = null,
-                            availableSsids = fresh.availableSsids(),
+                                        availableSsids = fresh.availableSsids(),
                             effectiveBandFilter = fresh.bandFilter,
                             radiusFraction = HeatmapEngine.recommendedRadius(active.points.size),
                             statusMessage = "Imported ${result.displayName} as ${active.name}. Tap the plan, then Measure here.",
@@ -451,8 +418,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     objectTool = null,
                     selectedObjectId = null,
                     gpsCountdown = null,
-                    calibrationWizard = null,
-                    availableSsids = emptyList(),
+                        availableSsids = emptyList(),
                     effectiveBandFilter = BandFilter.All,
                     radiusFraction = HeatmapEngine.recommendedRadius(0),
                     statusMessage = "Floor 1 is ready. Drag on the sheet to sketch walls, or use GPS as a guide.",
@@ -517,8 +483,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     objectTool = null,
                     selectedObjectId = null,
                     gpsCountdown = null,
-                    calibrationWizard = null,
-                    availableSsids = updated.availableSsids(),
+                        availableSsids = updated.availableSsids(),
                     effectiveBandFilter = updated.bandFilter,
                     radiusFraction = HeatmapEngine.recommendedRadius(0),
                     statusMessage = "$floorName is ready. Drag on the sheet to sketch walls, or use GPS as a guide.",
@@ -554,7 +519,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     objectTool = null,
                     selectedObjectId = null,
                     gpsCountdown = null,
-                    calibrationWizard = null,
                     availableSsids = available,
                     effectiveBandFilter = updated.bandFilter,
                     radiusFraction = radius,
@@ -624,6 +588,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val active = state.survey.activeFloor()
         if (active.floorPlan?.isCustom != true || state.isBusy) return
+        if (type != null && type != PlanObjectType.Room) return
         cancelGpsCountdownJob()
         val nextType = if (type != null && state.objectTool == type) null else type
         AppLog.i(
@@ -640,7 +605,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 statusMessage = if (nextType == null) {
                     "Tap the plan to place a marker, then tap Measure here."
                 } else {
-                    "Tap the plan to place a ${nextType.label}. Tap an existing object to select it."
+                    "Tap the plan to place a room. Tap an existing room to select it."
                 }
             )
         }
@@ -649,16 +614,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleObjectTap(point: NormalizedPoint, type: PlanObjectType) {
         val state = _uiState.value
         val active = state.survey.activeFloor()
+        if (type != PlanObjectType.Room) return
         val hit = planObjectAt(active.objects, point)
         if (hit != null) {
+            val label = hit.displayName()
             AppLog.i(
                 "MainViewModel",
-                "Plan object selected type=${hit.type.label} id=${hit.id} floor=${active.name} x=${hit.x} y=${hit.y} width=${hit.width} height=${hit.height}"
+                "Plan object selected type=${hit.type.label} id=${hit.id} name=${hit.name} floor=${active.name} x=${hit.x} y=${hit.y} width=${hit.width} height=${hit.height}"
             )
             _uiState.update {
                 it.copy(
                     selectedObjectId = hit.id,
-                    statusMessage = "${hit.type.label} selected on ${active.name}. Use Smaller or Larger to resize it."
+                    statusMessage = "$label selected on ${active.name}. Drag to move, or use Smaller, Larger, Rename, or Remove."
                 )
             }
             return
@@ -670,7 +637,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val halfHeight = height / 2f
         val placed = PlanObject(
             id = "obj-${System.currentTimeMillis()}-${active.objects.size + 1}",
-            type = type,
+            type = PlanObjectType.Room,
             x = point.x.coerceIn(halfWidth, 1f - halfWidth),
             y = point.y.coerceIn(halfHeight, 1f - halfHeight),
             width = width,
@@ -689,7 +656,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 survey = updated,
                 selectedObjectId = placed.id,
                 pendingPoint = null,
-                statusMessage = "Placed ${placed.type.label} on ${updatedFloor.name}. Use Smaller or Larger to resize it."
+                statusMessage = "Placed a room on ${updatedFloor.name}. Name it, drag it, or use Smaller and Larger."
             )
         }
         persistSurvey(updated)
@@ -715,18 +682,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val updated = state.survey.updateActiveFloor { floor ->
             floor.copy(objects = floor.objects.map { if (it.id == resized.id) resized else it })
         }
+        val label = resized.displayName()
         AppLog.i(
             "MainViewModel",
-            "Plan object resized type=${resized.type.label} id=${resized.id} floor=${active.name} scale=$scale width=${resized.width} height=${resized.height}"
+            "Plan object resized type=${resized.type.label} id=${resized.id} name=${resized.name} floor=${active.name} scale=$scale width=${resized.width} height=${resized.height}"
         )
         _uiState.update {
             it.copy(
                 survey = updated,
-                statusMessage = "${resized.type.label} resized on ${active.name}."
+                statusMessage = "$label resized on ${active.name}."
             )
         }
         persistSurvey(updated)
     }
+
+    fun renameObject(objectId: String, name: String) {
+        val state = _uiState.value
+        val active = state.survey.activeFloor()
+        if (active.floorPlan?.isCustom != true || state.isBusy) return
+        val target = active.objects.firstOrNull { it.id == objectId } ?: return
+        val trimmed = name.trim().take(MAX_ROOM_NAME_LENGTH)
+        if (target.name == trimmed) {
+            _uiState.update {
+                it.copy(
+                    selectedObjectId = target.id,
+                    statusMessage = "${target.displayName()} name unchanged on ${active.name}."
+                )
+            }
+            return
+        }
+        val renamed = target.copy(name = trimmed)
+        val updated = state.survey.updateActiveFloor { floor ->
+            floor.copy(objects = floor.objects.map { if (it.id == renamed.id) renamed else it })
+        }
+        AppLog.i(
+            "MainViewModel",
+            "Plan object renamed type=${renamed.type.label} id=${renamed.id} floor=${active.name} name=${renamed.name}"
+        )
+        _uiState.update {
+            it.copy(
+                survey = updated,
+                selectedObjectId = renamed.id,
+                statusMessage = if (trimmed.isBlank()) {
+                    "Room name cleared. It will show as Room."
+                } else {
+                    "Room renamed to $trimmed on ${active.name}."
+                }
+            )
+        }
+        persistSurvey(updated)
+    }
+
+    fun setGridSquareFeet(squareFeet: Float) {
+        val state = _uiState.value
+        val active = state.survey.activeFloor()
+        val plan = active.floorPlan ?: return
+        if (!plan.isCustom || state.isBusy) return
+        if (!squareFeet.isFinite()) return
+        val clamped = squareFeet.coerceIn(MIN_GRID_SQUARE_FEET, MAX_GRID_SQUARE_FEET)
+        val newPlan = plan.withGridSquareFeet(clamped)
+        val updated = state.survey.updateActiveFloor { floor -> floor.copy(floorPlan = newPlan) }
+        val actualSquareFeet = newPlan.gridSquareFeet()
+        AppLog.i(
+            "MainViewModel",
+            "Grid square updated floor=${active.name} requestedSquareFeet=$squareFeet actualSquareFeet=${round2(actualSquareFeet)} planWidthMeters=${round2(newPlan.widthMeters)} planHeightMeters=${round2(newPlan.planHeightMeters())}"
+        )
+        _uiState.update {
+            it.copy(
+                survey = updated,
+                statusMessage = "Grid square set to ${formatOneDecimal(actualSquareFeet)} sq ft. Plan width is now ${formatOneDecimal(newPlan.widthMeters)} m."
+            )
+        }
+        persistSurvey(updated)
+    }
+
+    private fun formatOneDecimal(value: Float): String =
+        ((value * 10f).roundToInt() / 10f).toString()
 
     fun moveObject(objectId: String, point: NormalizedPoint) {
         val state = _uiState.value
@@ -742,15 +773,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val updated = state.survey.updateActiveFloor { floor ->
             floor.copy(objects = floor.objects.map { if (it.id == moved.id) moved else it })
         }
+        val label = moved.displayName()
         AppLog.i(
             "MainViewModel",
-            "Plan object moved type=${moved.type.label} id=${moved.id} floor=${active.name} x=${moved.x} y=${moved.y}"
+            "Plan object moved type=${moved.type.label} id=${moved.id} name=${moved.name} floor=${active.name} x=${moved.x} y=${moved.y}"
         )
         _uiState.update {
             it.copy(
                 survey = updated,
                 selectedObjectId = moved.id,
-                statusMessage = "${moved.type.label} moved on ${active.name}."
+                statusMessage = "$label moved on ${active.name}."
             )
         }
         persistSurvey(updated)
@@ -766,15 +798,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             floor.copy(objects = floor.objects.filterNot { it.id == selectedId })
         }
         val remaining = updated.activeFloor().objects.size
+        val label = target.displayName()
         AppLog.i(
             "MainViewModel",
-            "Plan object removed type=${target.type.label} id=${target.id} floor=${active.name} remaining=$remaining"
+            "Plan object removed type=${target.type.label} id=${target.id} name=${target.name} floor=${active.name} remaining=$remaining"
         )
         _uiState.update {
             it.copy(
                 survey = updated,
                 selectedObjectId = null,
-                statusMessage = "Removed ${target.type.label} from ${active.name}. $remaining objects remain."
+                statusMessage = "Removed $label from ${active.name}. $remaining rooms remain."
             )
         }
         persistSurvey(updated)
@@ -795,14 +828,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun defaultObjectSize(type: PlanObjectType): Pair<Float, Float> = when (type) {
         PlanObjectType.Room -> 0.20f to 0.16f
-        PlanObjectType.Wall -> 0.22f to 0.022f
-        PlanObjectType.Door -> 0.045f to 0.072f
-        PlanObjectType.Window -> 0.10f to 0.022f
+        else -> 0.20f to 0.16f
     }
 
     private fun minObjectDimension(type: PlanObjectType): Float = when (type) {
         PlanObjectType.Room -> 0.04f
-        PlanObjectType.Wall, PlanObjectType.Door, PlanObjectType.Window -> 0.02f
+        else -> 0.04f
     }
 
     fun addWallStroke(points: List<NormalizedPoint>) {
@@ -861,10 +892,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onMapTap(point: NormalizedPoint) {
         val state = _uiState.value
-        if (state.calibrationWizard != null) {
-            handleCalibrationPlanTap(point)
-            return
-        }
         if (state.isBusy || state.wallDrawingEnabled) return
         val active = state.survey.activeFloor()
         val objectTool = state.objectTool
@@ -1070,8 +1097,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         gpsAnchorLat = null
         gpsAnchorLon = null
         gpsLastLocation = null
-        gpsCalOriginEastMeters = 0.0
-        gpsCalOriginNorthMeters = 0.0
         gpsLastLogMs = 0L
         gpsLastJumpLogMs = 0L
         gpsLastNetworkLogMs = 0L
@@ -1119,9 +1144,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     if (gpsActiveProviders.isEmpty()) {
                         cancelGpsCountdownJob()
-                        cancelCalibrationJob()
-                        gpsCalOriginEastMeters = 0.0
-                        gpsCalOriginNorthMeters = 0.0
                         AppLog.w("GpsAssist", "All location providers disabled; closing GPS tools")
                         _uiState.update {
                             it.copy(
@@ -1130,7 +1152,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 gpsTrail = emptyList(),
                                 gpsCountdown = null,
                                 gpsNetworkAccuracy = null,
-                                calibrationWizard = null,
                                 gpsStatus = "Location was turned off. Turn on Location and try Use GPS again."
                             )
                         }
@@ -1218,43 +1239,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         cancelGpsCountdownJob()
-        val active = state.survey.activeFloor()
-        val floorPlan = active.floorPlan
         gpsAnchorLat = location.latitude
         gpsAnchorLon = location.longitude
-        updateCalibrationOrigin(active.calibration, location.latitude, location.longitude)
         val accuracy = if (location.hasAccuracy()) location.accuracy else 0f
         resetGpsFilter(if (location.time > 0L) location.time else System.currentTimeMillis())
         recordGpsStabilitySample(0.0, 0.0, accuracy)
         gpsLastLogMs = System.currentTimeMillis()
         gpsLastJumpLogMs = 0L
         gpsLastGpsAccuracyMeters = accuracy
-        val projected = if (floorPlan != null) {
-            projectMetersToPlan(
-                eastMeters = 0.0,
-                northMeters = 0.0,
-                floorPlan = floorPlan,
-                calibration = active.calibration,
-                originEastMeters = gpsCalOriginEastMeters,
-                originNorthMeters = gpsCalOriginNorthMeters
-            )
-        } else {
-            NormalizedPoint(0.5f, 0.5f)
-        }
-        AppLog.i(
-            "GpsAssist",
-            "GPS re-anchored floor=${active.name} accuracyMeters=${accuracy.roundToInt()} provider=${location.provider} calibrated=${active.calibration != null} planX=${(projected.x * 1000).roundToInt() / 1000f} planY=${(projected.y * 1000).roundToInt() / 1000f}"
-        )
+        AppLog.i("GpsAssist", "GPS re-anchored at sheet center accuracyMeters=${accuracy.roundToInt()} provider=${location.provider}")
         _uiState.update {
             it.copy(
-                gpsFix = GpsFix(projected.x, projected.y, accuracy),
-                gpsTrail = listOf(projected),
+                gpsFix = GpsFix(0.5f, 0.5f, accuracy),
+                gpsTrail = listOf(NormalizedPoint(0.5f, 0.5f)),
                 gpsCountdown = null,
-                gpsStatus = if (active.calibration != null) {
-                    "GPS re-anchored with saved floor calibration. Accuracy +/-${accuracy.roundToInt()} m."
-                } else {
-                    "GPS re-anchored at sheet center. Accuracy +/-${accuracy.roundToInt()} m."
-                }
+                gpsStatus = "GPS re-anchored at sheet center. Accuracy +/-${accuracy.roundToInt()} m."
             )
         }
     }
@@ -1329,10 +1328,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         projectMetersToPlan(
                             eastMeters = snapshot.centerEastMeters,
                             northMeters = snapshot.centerNorthMeters,
-                            floorPlan = it,
-                            calibration = currentFloor.calibration,
-                            originEastMeters = gpsCalOriginEastMeters,
-                            originNorthMeters = gpsCalOriginNorthMeters
+                            floorPlan = it
                         )
                     }
                     if (projectedMean != null) {
@@ -1417,449 +1413,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         gpsCountdownJob?.cancel()
         gpsCountdownJob = null
     }
-
-    fun openCalibrationWizard() {
-        val state = _uiState.value
-        val active = state.survey.activeFloor()
-        if (active.floorPlan?.isCustom != true || state.isBusy) return
-        cancelGpsCountdownJob()
-        cancelCalibrationJob()
-        gpsStabilitySamples.clear()
-        AppLog.i(
-            "GpsCalibration",
-            "Wizard opened floor=${active.name} gpsEnabled=${state.gpsEnabled} existingCalibration=${active.calibration != null}"
-        )
-        _uiState.update {
-            it.copy(
-                wallDrawingEnabled = false,
-                objectTool = null,
-                selectedObjectId = null,
-                pendingPoint = null,
-                gpsCountdown = null,
-                calibrationWizard = CalibrationWizardState(
-                    step = CalibrationStep.Intro,
-                    message = "I will help GPS line up with this floor plan."
-                ),
-                statusMessage = "GPS calibration wizard open."
-            )
-        }
-    }
-
-    fun calibrationStart() {
-        val state = _uiState.value
-        val wizard = state.calibrationWizard ?: return
-        if (wizard.step != CalibrationStep.Intro) return
-        val active = state.survey.activeFloor()
-        if (active.floorPlan?.isCustom != true) return
-        if (!state.gpsEnabled || gpsAnchorLat == null || gpsAnchorLon == null || state.gpsFix == null) {
-            _uiState.update {
-                val currentWizard = it.calibrationWizard ?: return@update it
-                it.copy(
-                    calibrationWizard = currentWizard.copy(
-                        message = "GPS is not ready yet. Turn on GPS and wait for the blue dot."
-                    )
-                )
-            }
-            return
-        }
-        val firstMessage = "Point 1: Stand at a corner or landmark, then tap the exact same spot on the floor plan."
-        AppLog.i(
-            "GpsCalibration",
-            "Wizard started floor=${active.name} gpsAccuracyMeters=${state.gpsFix.accuracyMeters.roundToInt()}"
-        )
-        _uiState.update {
-            val currentWizard = it.calibrationWizard ?: return@update it
-            it.copy(
-                calibrationWizard = currentWizard.copy(
-                    step = CalibrationStep.PickPoint,
-                    targetPoint = null,
-                    references = emptyList(),
-                    captureRemainingSeconds = 0,
-                    captureStable = false,
-                    message = firstMessage,
-                    resultSummary = ""
-                )
-            )
-        }
-    }
-
-    private fun handleCalibrationPlanTap(point: NormalizedPoint) {
-        val state = _uiState.value
-        val wizard = state.calibrationWizard ?: return
-        if (wizard.step != CalibrationStep.PickPoint) return
-        val active = state.survey.activeFloor()
-        val plan = active.floorPlan ?: return
-        if (!plan.isCustom) return
-        if (!state.gpsEnabled || gpsAnchorLat == null || gpsAnchorLon == null || state.gpsFix == null) {
-            _uiState.update {
-                val currentWizard = it.calibrationWizard ?: return@update it
-                it.copy(
-                    calibrationWizard = currentWizard.copy(
-                        message = "GPS is not ready yet. Close calibration, turn on GPS, and wait for the blue dot."
-                    )
-                )
-            }
-            return
-        }
-        for ((index, ref) in wizard.references.withIndex()) {
-            val distance = planDistanceMeters(plan, point, NormalizedPoint(ref.planX, ref.planY))
-            if (distance < CALIBRATION_MIN_POINT_SEPARATION_METERS) {
-                val message = "That spot is only ${formatOneDecimal(distance)} m from point ${index + 1}. Pick a spot at least ${CALIBRATION_MIN_POINT_SEPARATION_METERS.roundToInt()} m away."
-                AppLog.i(
-                    "GpsCalibration",
-                    "Reference rejected floor=${active.name} distanceMeters=${round1(distance.toFloat())} existingPoint=${index + 1}"
-                )
-                _uiState.update {
-                    val currentWizard = it.calibrationWizard ?: return@update it
-                    it.copy(
-                        calibrationWizard = currentWizard.copy(
-                            targetPoint = null,
-                            message = message
-                        )
-                    )
-                }
-                return
-            }
-        }
-        startCalibrationCapture(point)
-    }
-
-    private fun startCalibrationCapture(point: NormalizedPoint) {
-        val state = _uiState.value
-        val wizard = state.calibrationWizard ?: return
-        val active = state.survey.activeFloor()
-        val plan = active.floorPlan ?: return
-        val gpsFix = state.gpsFix ?: return
-        cancelCalibrationJob()
-        gpsStabilitySamples.clear()
-        recordGpsStabilitySample(
-            eastMeters = gpsLastRawEastMeters,
-            northMeters = gpsLastRawNorthMeters,
-            accuracyMeters = gpsFix.accuracyMeters
-        )
-        val pointNumber = wizard.references.size + 1
-        val total = CALIBRATION_CAPTURE_SECONDS
-        AppLog.i(
-            "GpsCalibration",
-            "Capturing reference floor=${active.name} point=$pointNumber planX=${(point.x * 1000).roundToInt() / 1000f} planY=${(point.y * 1000).roundToInt() / 1000f} planWidthMeters=${round1(plan.widthMeters)}"
-        )
-        _uiState.update {
-            val currentWizard = it.calibrationWizard ?: return@update it
-            it.copy(
-                calibrationWizard = currentWizard.copy(
-                    step = CalibrationStep.Capturing,
-                    targetPoint = point,
-                    captureRemainingSeconds = total,
-                    captureStable = false,
-                    message = "Stay standing on the spot you tapped. Hold still while I collect GPS."
-                ),
-                statusMessage = "Calibration: hold still while GPS settles."
-            )
-        }
-        calibrationJob = viewModelScope.launch {
-            var remaining = total
-            var wasStable = false
-            while (remaining > 0) {
-                delay(GPS_COUNTDOWN_TICK_MS)
-                val currentState = _uiState.value
-                val wiz = currentState.calibrationWizard ?: return@launch
-                if (wiz.step != CalibrationStep.Capturing || !currentState.gpsEnabled) return@launch
-                val snapshot = gpsStabilitySnapshot()
-                if (snapshot.stable) {
-                    remaining -= 1
-                } else {
-                    if (remaining != total || wasStable) {
-                        AppLog.i(
-                            "GpsCalibration",
-                            "Capture reset point=$pointNumber driftMeters=${round1(snapshot.driftMeters)} limitMeters=${round1(snapshot.limitMeters)} samples=${snapshot.sampleCount} accuracyMeters=${snapshot.accuracyMeters.roundToInt()}"
-                        )
-                    }
-                    remaining = total
-                }
-                wasStable = snapshot.stable
-                AppLog.i(
-                    "GpsCalibration",
-                    "Capture tick point=$pointNumber remainingSeconds=$remaining stable=${snapshot.stable} driftMeters=${round1(snapshot.driftMeters)} limitMeters=${round1(snapshot.limitMeters)} samples=${snapshot.sampleCount} accuracyMeters=${snapshot.accuracyMeters.roundToInt()}"
-                )
-                if (remaining <= 0) {
-                    val target = wiz.targetPoint
-                    if (target != null) {
-                        val reference = CalibrationReferencePoint(
-                            planX = target.x,
-                            planY = target.y,
-                            gpsEastMeters = snapshot.centerEastMeters.toFloat(),
-                            gpsNorthMeters = snapshot.centerNorthMeters.toFloat(),
-                            accuracyMeters = snapshot.accuracyMeters
-                        )
-                        val updatedReferences = wiz.references + reference
-                        val nextMessage = if (updatedReferences.size < CALIBRATION_MIN_REFERENCES) {
-                            "Point ${updatedReferences.size} captured. Add another point a few meters away so I can correct rotation and size."
-                        } else {
-                            "Point ${updatedReferences.size} captured. Add another point for a better average, or finish calibration."
-                        }
-                        _uiState.update {
-                            val latest = it.calibrationWizard ?: return@update it
-                            it.copy(
-                                calibrationWizard = latest.copy(
-                                    step = CalibrationStep.PointCaptured,
-                                    targetPoint = null,
-                                    references = updatedReferences,
-                                    captureRemainingSeconds = 0,
-                                    captureStable = true,
-                                    message = nextMessage
-                                ),
-                                statusMessage = "Calibration point ${updatedReferences.size} captured on ${active.name}."
-                            )
-                        }
-                        AppLog.i(
-                            "GpsCalibration",
-                            "Reference captured floor=${active.name} point=${updatedReferences.size} planX=${(target.x * 1000).roundToInt() / 1000f} planY=${(target.y * 1000).roundToInt() / 1000f} gpsEastMeters=${round1(reference.gpsEastMeters)} gpsNorthMeters=${round1(reference.gpsNorthMeters)} accuracyMeters=${reference.accuracyMeters.roundToInt()} driftMeters=${round1(snapshot.driftMeters)} samples=${snapshot.sampleCount}"
-                        )
-                    }
-                    return@launch
-                }
-                val collecting = snapshot.sampleCount < GPS_PLACE_MIN_SAMPLES ||
-                    snapshot.accuracyMeters > GPS_PLACE_MAX_ACCURACY_METERS
-                _uiState.update {
-                    val latest = it.calibrationWizard ?: return@update it
-                    it.copy(
-                        calibrationWizard = latest.copy(
-                            captureRemainingSeconds = remaining,
-                            captureStable = snapshot.stable,
-                            message = when {
-                                snapshot.stable -> "Steady. Keep standing still."
-                                collecting -> "Waiting for a steady GPS signal. Stand still and hold your phone steady."
-                                else -> "Drift detected. Hold still until the countdown moves."
-                            }
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    fun calibrationAddAnotherPoint() {
-        val state = _uiState.value
-        val wizard = state.calibrationWizard ?: return
-        if (wizard.step != CalibrationStep.PointCaptured) return
-        val nextNumber = wizard.references.size + 1
-        AppLog.i(
-            "GpsCalibration",
-            "Add another point requested floor=${state.survey.activeFloor().name} nextPoint=$nextNumber"
-        )
-        _uiState.update {
-            val currentWizard = it.calibrationWizard ?: return@update it
-            it.copy(
-                calibrationWizard = currentWizard.copy(
-                    step = CalibrationStep.PickPoint,
-                    targetPoint = null,
-                    captureRemainingSeconds = 0,
-                    captureStable = false,
-                    message = "Point $nextNumber: Stand at another spot at least ${CALIBRATION_MIN_POINT_SEPARATION_METERS.roundToInt()} m from the others, then tap that exact spot on the floor plan."
-                ),
-                statusMessage = "Calibration: pick point $nextNumber on the floor plan."
-            )
-        }
-    }
-
-    fun calibrationFinish() {
-        val state = _uiState.value
-        val wizard = state.calibrationWizard ?: return
-        if (wizard.step != CalibrationStep.PointCaptured) return
-        val references = wizard.references
-        if (references.size < CALIBRATION_MIN_REFERENCES) {
-            _uiState.update {
-                val currentWizard = it.calibrationWizard ?: return@update it
-                it.copy(
-                    calibrationWizard = currentWizard.copy(
-                        message = "I need at least $CALIBRATION_MIN_REFERENCES points before I can calibrate this floor."
-                    )
-                )
-            }
-            return
-        }
-        val active = state.survey.activeFloor()
-        val plan = active.floorPlan ?: return
-        val anchorLat = gpsAnchorLat
-        val anchorLon = gpsAnchorLon
-        if (anchorLat == null || anchorLon == null) {
-            _uiState.update {
-                val currentWizard = it.calibrationWizard ?: return@update it
-                it.copy(
-                    calibrationWizard = currentWizard.copy(
-                        message = "GPS is not anchored right now. Close calibration, turn on GPS, and try again."
-                    )
-                )
-            }
-            return
-        }
-        val widthMeters = plan.widthMeters.coerceAtLeast(1f).toDouble()
-        val heightMeters = widthMeters * plan.heightPx.toDouble() / plan.widthPx.coerceAtLeast(1).toDouble()
-        val planPoints = references.map { ref ->
-            ((ref.planX - 0.5f) * widthMeters) to ((0.5f - ref.planY) * heightMeters)
-        }
-        val gpsPoints = references.map { it.gpsEastMeters.toDouble() to it.gpsNorthMeters.toDouble() }
-        val count = references.size.toDouble()
-        val gpsMeanX = gpsPoints.sumOf { it.first } / count
-        val gpsMeanY = gpsPoints.sumOf { it.second } / count
-        val planMeanX = planPoints.sumOf { it.first } / count
-        val planMeanY = planPoints.sumOf { it.second } / count
-        var real = 0.0
-        var imag = 0.0
-        var denom = 0.0
-        for (index in references.indices) {
-            val gx = gpsPoints[index].first - gpsMeanX
-            val gy = gpsPoints[index].second - gpsMeanY
-            val px = planPoints[index].first - planMeanX
-            val py = planPoints[index].second - planMeanY
-            real += px * gx + py * gy
-            imag += py * gx - px * gy
-            denom += gx * gx + gy * gy
-        }
-        if (denom < CALIBRATION_MIN_GPS_VARIANCE) {
-            _uiState.update {
-                val currentWizard = it.calibrationWizard ?: return@update it
-                it.copy(
-                    calibrationWizard = currentWizard.copy(
-                        message = "The GPS points are too close together for a reliable calibration. Add a point a few meters farther away."
-                    )
-                )
-            }
-            return
-        }
-        val scale = hypot(real, imag) / denom
-        val theta = atan2(imag, real)
-        if (!scale.isFinite() || scale !in CALIBRATION_MIN_SCALE..CALIBRATION_MAX_SCALE) {
-            _uiState.update {
-                val currentWizard = it.calibrationWizard ?: return@update it
-                it.copy(
-                    calibrationWizard = currentWizard.copy(
-                        message = "Those points gave an unrealistic scale. Add another point farther away or cancel and try again."
-                    )
-                )
-            }
-            return
-        }
-        val cosTheta = cos(theta)
-        val sinTheta = sin(theta)
-        val offsetX = planMeanX - scale * (cosTheta * gpsMeanX - sinTheta * gpsMeanY)
-        val offsetY = planMeanY - scale * (sinTheta * gpsMeanX + cosTheta * gpsMeanY)
-        var squaredResidual = 0.0
-        for (index in references.indices) {
-            val gx = gpsPoints[index].first
-            val gy = gpsPoints[index].second
-            val predictedX = scale * (cosTheta * gx - sinTheta * gy) + offsetX
-            val predictedY = scale * (sinTheta * gx + cosTheta * gy) + offsetY
-            val dx = predictedX - planPoints[index].first
-            val dy = predictedY - planPoints[index].second
-            squaredResidual += dx * dx + dy * dy
-        }
-        val residualMeters = sqrt(squaredResidual / count)
-        val rotationDegrees = Math.toDegrees(theta)
-        val calibration = FloorCalibration(
-            anchorLat = anchorLat,
-            anchorLon = anchorLon,
-            offsetX = offsetX.toFloat(),
-            offsetY = offsetY.toFloat(),
-            rotationDegrees = rotationDegrees.toFloat(),
-            scale = scale.toFloat(),
-            referenceCount = references.size,
-            residualMeters = residualMeters.toFloat(),
-            updatedAtMs = System.currentTimeMillis()
-        )
-        val updated = state.survey.updateActiveFloor { floor -> floor.copy(calibration = calibration) }
-        gpsCalOriginEastMeters = 0.0
-        gpsCalOriginNorthMeters = 0.0
-        val projectedNow = projectMetersToPlan(
-            eastMeters = gpsFilteredEastMeters,
-            northMeters = gpsFilteredNorthMeters,
-            floorPlan = plan,
-            calibration = calibration,
-            originEastMeters = 0.0,
-            originNorthMeters = 0.0
-        )
-        val existingTrail = _uiState.value.gpsTrail
-        val updatedTrail = if (existingTrail.isEmpty()) {
-            listOf(projectedNow)
-        } else {
-            val last = existingTrail.last()
-            val dx = projectedNow.x - last.x
-            val dy = projectedNow.y - last.y
-            if (dx * dx + dy * dy >= GPS_MIN_TRAIL_STEP * GPS_MIN_TRAIL_STEP) {
-                (existingTrail + projectedNow).takeLast(GPS_MAX_TRAIL_POINTS)
-            } else {
-                existingTrail
-            }
-        }
-        val rotationRounded = rotationDegrees.roundToInt()
-        val scalePercent = (scale * 100.0).roundToInt()
-        val resultSummary = "Saved for ${active.name}. I will shift GPS by ${formatOneDecimal(offsetX)} m east and ${formatOneDecimal(offsetY)} m north, rotate it by $rotationRounded degrees, and scale it to $scalePercent% to match your floor plan. Reference points: ${references.size}. Fit error: ${formatOneDecimal(residualMeters)} m."
-        AppLog.i(
-            "GpsCalibration",
-            "Calibration saved floor=${active.name} references=${references.size} scale=${round2(scale.toFloat())} rotationDegrees=${round1(rotationDegrees.toFloat())} offsetX=${round1(offsetX.toFloat())} offsetY=${round1(offsetY.toFloat())} residualMeters=${round1(residualMeters.toFloat())} planX=${(projectedNow.x * 1000).roundToInt() / 1000f} planY=${(projectedNow.y * 1000).roundToInt() / 1000f}"
-        )
-        _uiState.update {
-            val currentWizard = it.calibrationWizard ?: return@update it
-            it.copy(
-                survey = updated,
-                gpsFix = GpsFix(
-                    projectedNow.x,
-                    projectedNow.y,
-                    it.gpsFix?.accuracyMeters ?: gpsLastGpsAccuracyMeters
-                ),
-                gpsTrail = updatedTrail,
-                calibrationWizard = currentWizard.copy(
-                    step = CalibrationStep.Complete,
-                    targetPoint = null,
-                    captureRemainingSeconds = 0,
-                    captureStable = true,
-                    message = "Calibration saved for ${active.name}.",
-                    resultSummary = resultSummary
-                ),
-                statusMessage = "Calibration saved for ${active.name}."
-            )
-        }
-        persistSurvey(updated)
-    }
-
-    fun closeCalibrationWizard() {
-        val state = _uiState.value
-        val wizard = state.calibrationWizard ?: return
-        cancelCalibrationJob()
-        gpsStabilitySamples.clear()
-        val floorName = state.survey.activeFloor().name
-        val message = if (wizard.step == CalibrationStep.Complete) {
-            "Calibration saved for $floorName."
-        } else {
-            "Calibration closed. Nothing changed on $floorName."
-        }
-        AppLog.i(
-            "GpsCalibration",
-            "Wizard closed floor=$floorName step=${wizard.step} references=${wizard.references.size}"
-        )
-        _uiState.update {
-            it.copy(
-                calibrationWizard = null,
-                statusMessage = message
-            )
-        }
-    }
-
-    private fun cancelCalibrationJob() {
-        calibrationJob?.cancel()
-        calibrationJob = null
-    }
-
-    private fun planDistanceMeters(plan: FloorPlan, a: NormalizedPoint, b: NormalizedPoint): Double {
-        val widthMeters = plan.widthMeters.coerceAtLeast(1f).toDouble()
-        val heightMeters = widthMeters * plan.heightPx.toDouble() / plan.widthPx.coerceAtLeast(1).toDouble()
-        val dx = (a.x - b.x) * widthMeters
-        val dy = (a.y - b.y) * heightMeters
-        return hypot(dx, dy)
-    }
-
-    private fun formatOneDecimal(value: Double): String =
-        ((value * 10.0).roundToInt() / 10.0).toString()
 
     private fun resetGpsFilter(fixTimeMs: Long) {
         gpsFilteredEastMeters = 0.0
@@ -1947,8 +1500,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AppLog.w("GpsAssist", "Location permission denied for GPS guide")
         cancelGpsCountdownJob()
         gpsActiveProviders.clear()
-        gpsCalOriginEastMeters = 0.0
-        gpsCalOriginNorthMeters = 0.0
         _uiState.update {
             it.copy(
                 gpsEnabled = false,
@@ -1963,22 +1514,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopGpsAssist() {
         val state = _uiState.value
-        if (!state.gpsEnabled && gpsListener == null && state.calibrationWizard == null) return
+        if (!state.gpsEnabled && gpsListener == null) return
         stopGpsListenerOnly()
         cancelGpsCountdownJob()
-        cancelCalibrationJob()
-        if (state.calibrationWizard != null) {
-            AppLog.i(
-                "GpsCalibration",
-                "Calibration wizard closed because GPS stopped floor=${state.survey.activeFloor().name}"
-            )
-        }
         gpsAnchorLat = null
         gpsAnchorLon = null
         gpsLastLocation = null
         gpsActiveProviders.clear()
-        gpsCalOriginEastMeters = 0.0
-        gpsCalOriginNorthMeters = 0.0
         gpsLastLogMs = 0L
         gpsLastJumpLogMs = 0L
         gpsLastNetworkLogMs = 0L
@@ -1992,7 +1534,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 gpsTrail = emptyList(),
                 gpsCountdown = null,
                 gpsNetworkAccuracy = null,
-                calibrationWizard = null,
                 gpsStatus = ""
             )
         }
@@ -2057,10 +1598,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     projected = projectMetersToPlan(
                         eastMeters = gpsFilteredEastMeters,
                         northMeters = gpsFilteredNorthMeters,
-                        floorPlan = floorPlan,
-                        calibration = active.calibration,
-                        originEastMeters = gpsCalOriginEastMeters,
-                        originNorthMeters = gpsCalOriginNorthMeters
+                        floorPlan = floorPlan
                     )
                 }
             }
@@ -2153,33 +1691,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             gpsLastLocation = location
             gpsAnchorLat = location.latitude
             gpsAnchorLon = location.longitude
-            updateCalibrationOrigin(active.calibration, location.latitude, location.longitude)
             resetGpsFilter(fixTimeMs)
             recordGpsStabilitySample(0.0, 0.0, accuracy)
             gpsLastLogMs = System.currentTimeMillis()
             gpsLastJumpLogMs = 0L
             gpsLastGpsAccuracyMeters = accuracy
-            val projectedAnchor = projectMetersToPlan(
-                eastMeters = 0.0,
-                northMeters = 0.0,
-                floorPlan = floorPlan,
-                calibration = active.calibration,
-                originEastMeters = gpsCalOriginEastMeters,
-                originNorthMeters = gpsCalOriginNorthMeters
-            )
             AppLog.i(
                 "GpsAssist",
-                "GPS anchored floor=${active.name} provider=${location.provider} accuracyMeters=${accuracy.roundToInt()} limitMeters=${anchorLimit.roundToInt()} calibrated=${active.calibration != null} planX=${(projectedAnchor.x * 1000).roundToInt() / 1000f} planY=${(projectedAnchor.y * 1000).roundToInt() / 1000f}"
+                "GPS anchored at sheet center floor=${active.name} provider=${location.provider} accuracyMeters=${accuracy.roundToInt()} limitMeters=${anchorLimit.roundToInt()}"
             )
             _uiState.update {
                 it.copy(
-                    gpsFix = GpsFix(projectedAnchor.x, projectedAnchor.y, accuracy),
-                    gpsTrail = listOf(projectedAnchor),
-                    gpsStatus = if (active.calibration != null) {
-                        "GPS anchored with saved floor calibration. Accuracy +/-${accuracy.roundToInt()} m."
-                    } else {
-                        "GPS anchored at sheet center. Accuracy +/-${accuracy.roundToInt()} m. Hold still briefly or walk slowly."
-                    }
+                    gpsFix = GpsFix(0.5f, 0.5f, accuracy),
+                    gpsTrail = listOf(NormalizedPoint(0.5f, 0.5f)),
+                    gpsStatus = "GPS anchored at sheet center. Accuracy +/-${accuracy.roundToInt()} m. Hold still briefly or walk slowly."
                 )
             }
             return
@@ -2259,24 +1784,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         gpsLastGpsAccuracyMeters = accuracy
         recordGpsStabilitySample(rawEast, rawNorth, accuracy)
 
-        val planMeters = metersToPlanMeters(
-            gpsFilteredEastMeters,
-            gpsFilteredNorthMeters,
-            state.survey.activeFloor().calibration,
-            gpsCalOriginEastMeters,
-            gpsCalOriginNorthMeters
-        )
-        val growth = maybeExpandCustomPlan(planMeters.first, planMeters.second, state)
+        val growth = maybeExpandCustomPlan(gpsFilteredEastMeters, gpsFilteredNorthMeters, state)
         val effectivePlan = growth?.floorPlan ?: floorPlan
-        val effectiveCalibration = (growth?.survey ?: state.survey).activeFloor().calibration
         val projected = projectMetersToPlan(
             eastMeters = gpsFilteredEastMeters,
             northMeters = gpsFilteredNorthMeters,
-            floorPlan = effectivePlan,
-            calibration = effectiveCalibration,
-            originEastMeters = gpsCalOriginEastMeters,
-            originNorthMeters = gpsCalOriginNorthMeters
-        ) ?: return
+            floorPlan = effectivePlan
+        )
         val currentState = _uiState.value
         val existingTrail = if (growth != null) {
             currentState.gpsTrail.map { growth.scale(it) }
@@ -2300,31 +1814,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             currentState.pendingPoint
         }
-        val updatedWizard = if (growth != null) {
-            currentState.calibrationWizard?.let { wizard ->
-                wizard.copy(
-                    targetPoint = wizard.targetPoint?.let { growth.scale(it) },
-                    references = wizard.references.map { reference ->
-                        val scaled = growth.scale(NormalizedPoint(reference.planX, reference.planY))
-                        reference.copy(planX = scaled.x, planY = scaled.y)
-                    }
-                )
-            }
-        } else {
-            currentState.calibrationWizard
-        }
         val countdownActive = currentState.gpsCountdown != null
-        val wizardCapturing = currentState.calibrationWizard?.step == CalibrationStep.Capturing
         _uiState.update {
             it.copy(
                 survey = growth?.survey ?: it.survey,
                 floorPlanImage = growth?.bitmap ?: it.floorPlanImage,
                 pendingPoint = updatedPending,
-                calibrationWizard = updatedWizard,
                 gpsFix = GpsFix(projected.x, projected.y, accuracy),
                 gpsTrail = updatedTrail,
                 gpsStatus = when {
-                    wizardCapturing -> "Calibration: stand still while I collect GPS..."
                     countdownActive -> "Stand still. Checking GPS drift for placement..."
                     snapToRaw -> "GPS re-acquired position. Accuracy +/-${accuracy.roundToInt()} m."
                     following -> "GPS guide active. Accuracy +/-${accuracy.roundToInt()} m. Jitter filter on."
@@ -2343,7 +1841,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             gpsLastLogMs = now
             AppLog.i(
                 "GpsAssist",
-                "GPS fix provider=${location.provider} accuracyMeters=${accuracy.roundToInt()} rawStepMeters=${round1(rawStepMeters.toFloat())} offsetMeters=${round1(offsetMeters.toFloat())} moving=$moving following=$following moveFixes=$gpsConsecutiveMoveFixes snap=$snapToRaw planX=${(projected.x * 1000).roundToInt() / 1000f} planY=${(projected.y * 1000).roundToInt() / 1000f} calibrated=${effectiveCalibration != null} trailPoints=${updatedTrail.size}"
+                "GPS fix provider=${location.provider} accuracyMeters=${accuracy.roundToInt()} rawStepMeters=${round1(rawStepMeters.toFloat())} offsetMeters=${round1(offsetMeters.toFloat())} moving=$moving following=$following moveFixes=$gpsConsecutiveMoveFixes snap=$snapToRaw planX=${(projected.x * 1000).roundToInt() / 1000f} planY=${(projected.y * 1000).roundToInt() / 1000f} trailPoints=${updatedTrail.size}"
             )
         }
     }
@@ -2415,7 +1913,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         AppLog.i(
             "GpsAssist",
-            "Blank plan auto-expanded floor=${active.name} widthMeters=${round1(oldWidthMeters)}->${round1(newPlan.widthMeters)} heightMeters=${round1(oldHeightMeters.toFloat())}->${round1(newHeightMeters)} pixels=${plan.widthPx}x${plan.heightPx}->${newWidthPx}x${newHeightPx} points=${active.points.size} walls=${active.wallStrokes.size} objects=${active.objects.size} calibrated=${active.calibration != null}"
+            "Blank plan auto-expanded floor=${active.name} widthMeters=${round1(oldWidthMeters)}->${round1(newPlan.widthMeters)} heightMeters=${round1(oldHeightMeters.toFloat())}->${round1(newHeightMeters)} pixels=${plan.widthPx}x${plan.heightPx}->${newWidthPx}x${newHeightPx} points=${active.points.size} walls=${active.wallStrokes.size} objects=${active.objects.size}"
         )
         return PlanGrowth(
             floorPlan = newPlan,
@@ -2426,49 +1924,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private fun updateCalibrationOrigin(calibration: FloorCalibration?, anchorLat: Double, anchorLon: Double) {
-        if (calibration == null) {
-            gpsCalOriginEastMeters = 0.0
-            gpsCalOriginNorthMeters = 0.0
-            return
-        }
-        gpsCalOriginEastMeters =
-            (anchorLon - calibration.anchorLon) * cos(Math.toRadians(calibration.anchorLat)) * 111_320.0
-        gpsCalOriginNorthMeters = (anchorLat - calibration.anchorLat) * 110_540.0
-    }
-
-    private fun metersToPlanMeters(
-        eastMeters: Double,
-        northMeters: Double,
-        calibration: FloorCalibration?,
-        originEastMeters: Double,
-        originNorthMeters: Double
-    ): Pair<Double, Double> {
-        if (calibration == null) return eastMeters to northMeters
-        val calEast = eastMeters + originEastMeters
-        val calNorth = northMeters + originNorthMeters
-        val angle = Math.toRadians(calibration.rotationDegrees.toDouble())
-        val cosAngle = cos(angle)
-        val sinAngle = sin(angle)
-        val scale = calibration.scale.toDouble()
-        val planEast = scale * (cosAngle * calEast - sinAngle * calNorth) + calibration.offsetX
-        val planNorth = scale * (sinAngle * calEast + cosAngle * calNorth) + calibration.offsetY
-        return planEast to planNorth
-    }
-
     private fun projectMetersToPlan(
         eastMeters: Double,
         northMeters: Double,
-        floorPlan: FloorPlan,
-        calibration: FloorCalibration? = null,
-        originEastMeters: Double = 0.0,
-        originNorthMeters: Double = 0.0
+        floorPlan: FloorPlan
     ): NormalizedPoint {
-        val planMeters = metersToPlanMeters(eastMeters, northMeters, calibration, originEastMeters, originNorthMeters)
         val widthMeters = floorPlan.widthMeters.coerceAtLeast(1f)
         val heightMeters = widthMeters * (floorPlan.heightPx.toFloat() / floorPlan.widthPx.coerceAtLeast(1).toFloat())
-        val x = 0.5f + (planMeters.first / widthMeters).toFloat()
-        val y = 0.5f - (planMeters.second / heightMeters).toFloat()
+        val x = 0.5f + (eastMeters / widthMeters).toFloat()
+        val y = 0.5f - (northMeters / heightMeters).toFloat()
         return NormalizedPoint(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
     }
 
@@ -2712,11 +2176,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val MAX_OBJECT_DIMENSION = 0.95f
         private const val OBJECT_TOUCH_PADDING_X = 0.016f
         private const val OBJECT_TOUCH_PADDING_Y = 0.03f
-        private const val CALIBRATION_CAPTURE_SECONDS = 5
-        private const val CALIBRATION_MIN_REFERENCES = 2
-        private const val CALIBRATION_MIN_POINT_SEPARATION_METERS = 2.0
-        private const val CALIBRATION_MIN_GPS_VARIANCE = 0.25
-        private const val CALIBRATION_MIN_SCALE = 0.5
-        private const val CALIBRATION_MAX_SCALE = 2.0
+        private const val MAX_ROOM_NAME_LENGTH = 40
+        private const val MIN_GRID_SQUARE_FEET = 0.25f
+        private const val MAX_GRID_SQUARE_FEET = 1000f
     }
 }

@@ -1,6 +1,7 @@
 package com.roundsalmon4.heatmap.model
 
 import kotlinx.serialization.Serializable
+import kotlin.math.sqrt
 
 @Serializable
 enum class Band(val label: String) {
@@ -62,6 +63,23 @@ data class FloorPlan(
 )
 
 const val GPS_PLAN_WIDTH_METERS = 28f
+const val CUSTOM_PLAN_GRID_CELL_PX = 40
+const val METERS_TO_FEET = 3.2808399f
+
+fun FloorPlan.planHeightMeters(): Float =
+    widthMeters * heightPx.toFloat() / widthPx.coerceAtLeast(1).toFloat()
+
+fun FloorPlan.gridSquareFeet(): Float {
+    val cellMeters = widthMeters * CUSTOM_PLAN_GRID_CELL_PX / widthPx.coerceAtLeast(1).toFloat()
+    val cellFeet = cellMeters * METERS_TO_FEET
+    return cellFeet * cellFeet
+}
+
+fun FloorPlan.withGridSquareFeet(squareFeet: Float): FloorPlan {
+    val sideMeters = sqrt(squareFeet) / METERS_TO_FEET
+    val widthMeters = sideMeters * widthPx.coerceAtLeast(1).toFloat() / CUSTOM_PLAN_GRID_CELL_PX
+    return copy(widthMeters = widthMeters)
+}
 
 @Serializable
 enum class PlanObjectType(val label: String) {
@@ -78,21 +96,17 @@ data class PlanObject(
     val x: Float,
     val y: Float,
     val width: Float,
-    val height: Float
+    val height: Float,
+    val name: String = ""
 )
 
-@Serializable
-data class FloorCalibration(
-    val anchorLat: Double,
-    val anchorLon: Double,
-    val offsetX: Float = 0f,
-    val offsetY: Float = 0f,
-    val rotationDegrees: Float = 0f,
-    val scale: Float = 1f,
-    val referenceCount: Int = 0,
-    val residualMeters: Float = 0f,
-    val updatedAtMs: Long = 0L
-)
+fun PlanObject.displayName(): String = name.trim().ifBlank { type.label }
+
+fun PlanObject.areaSquareFeet(plan: FloorPlan): Float {
+    val widthFeet = width * plan.widthMeters * METERS_TO_FEET
+    val heightFeet = height * plan.planHeightMeters() * METERS_TO_FEET
+    return widthFeet * heightFeet
+}
 
 @Serializable
 data class FloorData(
@@ -102,8 +116,7 @@ data class FloorData(
     val points: List<SamplePoint> = emptyList(),
     val wallStrokes: List<List<NormalizedPoint>> = emptyList(),
     val radiusFraction: Float? = null,
-    val objects: List<PlanObject> = emptyList(),
-    val calibration: FloorCalibration? = null
+    val objects: List<PlanObject> = emptyList()
 )
 
 @Serializable

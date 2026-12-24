@@ -6,6 +6,7 @@ import com.roundsalmon4.heatmap.model.BandFilter
 import com.roundsalmon4.heatmap.model.FloorData
 import com.roundsalmon4.heatmap.model.FloorPlan
 import com.roundsalmon4.heatmap.model.NormalizedPoint
+import com.roundsalmon4.heatmap.model.PlanObjectType
 import com.roundsalmon4.heatmap.model.SamplePoint
 import com.roundsalmon4.heatmap.model.Survey
 import com.roundsalmon4.heatmap.model.activeFloor
@@ -95,7 +96,10 @@ class SurveyStore(context: Context) {
     }
 
     private fun normalizeSurvey(survey: Survey): Survey {
-        val floors = survey.floors.ifEmpty { listOf(FloorData()) }
+        val floors = survey.floors.ifEmpty { listOf(FloorData()) }.map { floor ->
+            val rooms = floor.objects.filter { it.type == PlanObjectType.Room }
+            if (rooms.size == floor.objects.size) floor else floor.copy(objects = rooms)
+        }
         val selectedId = survey.selectedFloorId?.takeIf { id -> floors.any { it.id == id } }
             ?: floors.first().id
         return survey.copy(

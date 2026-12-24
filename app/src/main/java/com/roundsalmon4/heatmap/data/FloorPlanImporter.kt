@@ -12,6 +12,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
 import com.roundsalmon4.heatmap.logging.AppLog
+import com.roundsalmon4.heatmap.model.CUSTOM_PLAN_GRID_CELL_PX
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -196,15 +197,15 @@ class FloorPlanImporter(
         }
         var x = 0
         while (x <= width) {
-            val paint = if (x % 200 == 0) majorPaint else minorPaint
+            val paint = if (x % (CUSTOM_PLAN_GRID_CELL_PX * 5) == 0) majorPaint else minorPaint
             canvas.drawLine(x.toFloat(), 0f, x.toFloat(), height.toFloat(), paint)
-            x += 40
+            x += CUSTOM_PLAN_GRID_CELL_PX
         }
         var y = 0
         while (y <= height) {
-            val paint = if (y % 200 == 0) majorPaint else minorPaint
+            val paint = if (y % (CUSTOM_PLAN_GRID_CELL_PX * 5) == 0) majorPaint else minorPaint
             canvas.drawLine(0f, y.toFloat(), width.toFloat(), y.toFloat(), paint)
-            y += 40
+            y += CUSTOM_PLAN_GRID_CELL_PX
         }
         return bitmap
     }

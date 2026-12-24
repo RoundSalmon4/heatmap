@@ -50,6 +50,7 @@ import com.roundsalmon4.heatmap.model.PlanObjectType
 import com.roundsalmon4.heatmap.model.Survey
 import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.bestRssiFor
+import com.roundsalmon4.heatmap.model.displayName
 
 private const val WALL_POINT_MIN_DISTANCE = 0.006f
 
@@ -107,8 +108,6 @@ fun MapCanvas(
     gpsEnabled: Boolean,
     gpsFix: GpsFix?,
     gpsTrail: List<NormalizedPoint>,
-    calibrationTarget: NormalizedPoint?,
-    calibrationPoints: List<NormalizedPoint>,
     onTap: (NormalizedPoint) -> Unit,
     onWallStrokeFinished: (List<NormalizedPoint>) -> Unit,
     onObjectMoved: (String, NormalizedPoint) -> Unit,
@@ -423,14 +422,6 @@ fun MapCanvas(
                 )
             }
 
-            if (tab == AppTab.Survey && (calibrationTarget != null || calibrationPoints.isNotEmpty())) {
-                drawCalibrationOverlay(
-                    target = calibrationTarget,
-                    points = calibrationPoints,
-                    geometry = currentGeometry
-                )
-            }
-
             if (tab == AppTab.Survey && !wallDrawingEnabled && pendingPoint != null) {
                 val marker = currentGeometry.screen(pendingPoint.x, pendingPoint.y)
                 drawCircle(color = Color.White.copy(alpha = 0.95f), radius = 12.dp.toPx(), center = marker)
@@ -466,119 +457,41 @@ private fun DrawScope.drawPlanObjects(
         color = android.graphics.Color.rgb(38, 50, 56)
     }
     for (obj in objects) {
+        if (obj.type != PlanObjectType.Room) continue
         val center = geometry.screen(obj.x, obj.y)
         val width = (obj.width * geometry.width).coerceAtLeast(2f)
         val height = (obj.height * geometry.height).coerceAtLeast(2f)
         val topLeft = Offset(center.x - width / 2f, center.y - height / 2f)
         val size = Size(width, height)
         val selected = obj.id == selectedObjectId
-        val strokeWidth = (if (selected) 2.2.dp else 1.6.dp).toPx()
-        when (obj.type) {
-            PlanObjectType.Room -> {
-                drawRect(
-                    color = Color(0xFFEDF3F8).copy(alpha = 0.78f),
-                    topLeft = topLeft,
-                    size = size
-                )
-                drawRect(
-                    color = Color(0xFF37474F),
-                    topLeft = topLeft,
-                    size = size,
-                    style = Stroke(width = 3.2.dp.toPx())
-                )
-                val inset = 2.dp.toPx()
-                if (width > inset * 2f + 2f && height > inset * 2f + 2f) {
-                    drawRect(
-                        color = Color(0xFFF7F4EE).copy(alpha = 0.9f),
-                        topLeft = Offset(topLeft.x + inset, topLeft.y + inset),
-                        size = Size(width - inset * 2f, height - inset * 2f),
-                        style = Stroke(width = 1.1.dp.toPx())
-                    )
-                }
-            }
-            PlanObjectType.Wall -> {
-                drawRoundRect(
-                    color = Color(0xFF455A64),
-                    topLeft = topLeft,
-                    size = size,
-                    cornerRadius = CornerRadius(
-                        minOf(width, height) * 0.35f,
-                        minOf(width, height) * 0.35f
-                    )
-                )
-                if (width > 6.dp.toPx() && height > 3.dp.toPx()) {
-                    drawLine(
-                        color = Color(0xFF90A4AE).copy(alpha = 0.6f),
-                        start = Offset(topLeft.x + 2.dp.toPx(), center.y),
-                        end = Offset(topLeft.x + width - 2.dp.toPx(), center.y),
-                        strokeWidth = 1.dp.toPx()
-                    )
-                }
-            }
-            PlanObjectType.Door -> {
-                val ink = Color(0xFF6D4C41)
-                val hinge = Offset(topLeft.x, topLeft.y + height)
-                drawLine(
-                    color = ink.copy(alpha = 0.35f),
-                    start = hinge,
-                    end = Offset(topLeft.x + width, hinge.y),
-                    strokeWidth = 1.2.dp.toPx()
-                )
-                drawArc(
-                    color = ink.copy(alpha = 0.85f),
-                    startAngle = 270f,
-                    sweepAngle = 90f,
-                    useCenter = false,
-                    topLeft = Offset(topLeft.x - width, topLeft.y),
-                    size = Size(width * 2f, height * 2f),
-                    style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
-                )
-                drawLine(
-                    color = ink,
-                    start = hinge,
-                    end = Offset(topLeft.x, topLeft.y),
-                    strokeWidth = 2.4.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-                drawCircle(color = ink, radius = 2.dp.toPx(), center = hinge)
-            }
-            PlanObjectType.Window -> {
-                drawRect(
-                    color = Color(0xFFE1F5FE).copy(alpha = 0.8f),
-                    topLeft = topLeft,
-                    size = size
-                )
-                drawRect(
-                    color = Color(0xFF37474F),
-                    topLeft = topLeft,
-                    size = size,
-                    style = Stroke(width = 1.8.dp.toPx())
-                )
-                val innerLeft = topLeft.x + 1.8.dp.toPx()
-                val innerRight = topLeft.x + width - 1.8.dp.toPx()
-                if (innerRight > innerLeft) {
-                    val glass = Color(0xFF0288D1)
-                    val lineOneY = topLeft.y + height * 0.33f
-                    val lineTwoY = topLeft.y + height * 0.67f
-                    drawLine(
-                        color = glass,
-                        start = Offset(innerLeft, lineOneY),
-                        end = Offset(innerRight, lineOneY),
-                        strokeWidth = 1.4.dp.toPx()
-                    )
-                    drawLine(
-                        color = glass,
-                        start = Offset(innerLeft, lineTwoY),
-                        end = Offset(innerRight, lineTwoY),
-                        strokeWidth = 1.4.dp.toPx()
-                    )
-                }
-            }
+        drawRect(
+            color = Color(0xFFEDF3F8).copy(alpha = 0.78f),
+            topLeft = topLeft,
+            size = size
+        )
+        drawRect(
+            color = Color(0xFF37474F),
+            topLeft = topLeft,
+            size = size,
+            style = Stroke(width = 3.2.dp.toPx())
+        )
+        val inset = 2.dp.toPx()
+        if (width > inset * 2f + 2f && height > inset * 2f + 2f) {
+            drawRect(
+                color = Color(0xFFF7F4EE).copy(alpha = 0.9f),
+                topLeft = Offset(topLeft.x + inset, topLeft.y + inset),
+                size = Size(width - inset * 2f, height - inset * 2f),
+                style = Stroke(width = 1.1.dp.toPx())
+            )
         }
-        if (obj.type == PlanObjectType.Room) {
-            val label = obj.type.label
-            textPaint.textSize = 10.sp.toPx()
-            if (width >= textPaint.measureText(label) + 10.dp.toPx() &&
+        var label = obj.displayName()
+        textPaint.textSize = 10.sp.toPx()
+        val maxTextWidth = (width - 10.dp.toPx()).coerceAtLeast(0f)
+        if (maxTextWidth > 0f) {
+            while (label.length > 3 && textPaint.measureText(label) > maxTextWidth) {
+                label = label.dropLast(4).trimEnd() + "..."
+            }
+            if (textPaint.measureText(label) <= maxTextWidth &&
                 height >= textPaint.textSize + 7.dp.toPx()
             ) {
                 val baseline = center.y - (textPaint.ascent() + textPaint.descent()) / 2f
@@ -663,53 +576,6 @@ private fun DrawScope.drawGpsOverlay(
     }
     drawCircle(color = Color.White, radius = 9.dp.toPx(), center = center)
     drawCircle(color = Color(0xFF1565C0), radius = 6.dp.toPx(), center = center)
-}
-
-private fun DrawScope.drawCalibrationOverlay(
-    target: NormalizedPoint?,
-    points: List<NormalizedPoint>,
-    geometry: MapGeometry
-) {
-    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        color = android.graphics.Color.WHITE
-        textSize = 9.sp.toPx()
-    }
-    for (index in points.indices) {
-        val center = geometry.screen(points[index].x, points[index].y)
-        drawCircle(color = Color.White, radius = 9.5.dp.toPx(), center = center)
-        drawCircle(color = Color(0xFF2E7D32), radius = 7.5.dp.toPx(), center = center)
-        val label = (index + 1).toString()
-        val baseline = center.y - (textPaint.ascent() + textPaint.descent()) / 2f
-        drawContext.canvas.nativeCanvas.drawText(label, center.x, baseline, textPaint)
-    }
-    if (target != null) {
-        val center = geometry.screen(target.x, target.y)
-        drawCircle(
-            color = Color.White.copy(alpha = 0.85f),
-            radius = 13.dp.toPx(),
-            center = center
-        )
-        drawCircle(
-            color = Color(0xFF2E7D32),
-            radius = 13.dp.toPx(),
-            center = center,
-            style = Stroke(width = 2.5.dp.toPx())
-        )
-        drawLine(
-            color = Color(0xFF2E7D32),
-            start = Offset(center.x - 7.dp.toPx(), center.y),
-            end = Offset(center.x + 7.dp.toPx(), center.y),
-            strokeWidth = 1.8.dp.toPx()
-        )
-        drawLine(
-            color = Color(0xFF2E7D32),
-            start = Offset(center.x, center.y - 7.dp.toPx()),
-            end = Offset(center.x, center.y + 7.dp.toPx()),
-            strokeWidth = 1.8.dp.toPx()
-        )
-    }
 }
 
 private fun DrawScope.drawWallStroke(

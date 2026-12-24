@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -29,6 +30,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
@@ -59,8 +61,6 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.roundsalmon4.heatmap.AppTab
-import com.roundsalmon4.heatmap.CalibrationStep
-import com.roundsalmon4.heatmap.CalibrationWizardState
 import com.roundsalmon4.heatmap.GpsCountdownState
 import com.roundsalmon4.heatmap.MainUiState
 import com.roundsalmon4.heatmap.MainViewModel
@@ -68,9 +68,11 @@ import com.roundsalmon4.heatmap.heatmap.HeatmapEngine
 import com.roundsalmon4.heatmap.heatmap.HeatmapPalette
 import com.roundsalmon4.heatmap.model.BandFilter
 import com.roundsalmon4.heatmap.model.FloorData
-import com.roundsalmon4.heatmap.model.NormalizedPoint
 import com.roundsalmon4.heatmap.model.PlanObjectType
 import com.roundsalmon4.heatmap.model.activeFloor
+import com.roundsalmon4.heatmap.model.areaSquareFeet
+import com.roundsalmon4.heatmap.model.displayName
+import com.roundsalmon4.heatmap.model.gridSquareFeet
 import com.roundsalmon4.heatmap.model.hasBand
 import kotlin.math.roundToInt
 
@@ -223,12 +225,6 @@ fun HeatmapApp(viewModel: MainViewModel) {
                     gpsEnabled = state.selectedTab == AppTab.Survey && state.gpsEnabled,
                     gpsFix = state.gpsFix,
                     gpsTrail = state.gpsTrail,
-                    calibrationTarget = if (state.selectedTab == AppTab.Survey) state.calibrationWizard?.targetPoint else null,
-                    calibrationPoints = if (state.selectedTab == AppTab.Survey) {
-                        state.calibrationWizard?.references?.map { NormalizedPoint(it.planX, it.planY) } ?: emptyList()
-                    } else {
-                        emptyList()
-                    },
                     onTap = viewModel::onMapTap,
                     onWallStrokeFinished = viewModel::addWallStroke,
                     onObjectMoved = viewModel::moveObject,
@@ -263,41 +259,30 @@ fun HeatmapApp(viewModel: MainViewModel) {
                     }
                 }
 
-                if (state.calibrationWizard != null) {
-                    CalibrationWizardPanel(
-                        state = state,
-                        viewModel = viewModel,
-                        onGpsClick = onGpsClick,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                    )
-                } else {
-                    ControlsPanel(
-                        state = state,
-                        viewModel = viewModel,
-                        onMeasureClick = {
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.ACCESS_FINE_LOCATION
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (granted) {
-                                viewModel.measureAtPending()
-                            } else {
-                                permissionLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                        Manifest.permission.ACCESS_COARSE_LOCATION
-                                    )
+                ControlsPanel(
+                    state = state,
+                    viewModel = viewModel,
+                    onMeasureClick = {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.ACCESS_FINE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            viewModel.measureAtPending()
+                        } else {
+                            permissionLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                    Manifest.permission.ACCESS_COARSE_LOCATION
                                 )
-                            }
-                        },
-                        onGpsClick = onGpsClick,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                    )
-                }
+                            )
+                        }
+                    },
+                    onGpsClick = onGpsClick,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                )
             }
         }
     }
@@ -375,218 +360,6 @@ private fun GpsCountdownCard(
                 Text("Cancel")
             }
         }
-    }
-}
-
-@Composable
-private fun CalibrationWizardPanel(
-    state: MainUiState,
-    viewModel: MainViewModel,
-    onGpsClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val wizard = state.calibrationWizard ?: return
-    Surface(
-        modifier = modifier.padding(8.dp),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
-        tonalElevation = 4.dp,
-        shadowElevation = 6.dp
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "GPS calibration wizard",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f)
-                )
-                if (wizard.step != CalibrationStep.Complete) {
-                    TextButton(onClick = viewModel::closeCalibrationWizard) {
-                        Text("Cancel")
-                    }
-                }
-            }
-            when (wizard.step) {
-                CalibrationStep.Intro -> CalibrationIntroContent(state, viewModel, onGpsClick)
-                CalibrationStep.PickPoint -> CalibrationPickPointContent(wizard)
-                CalibrationStep.Capturing -> CalibrationCapturingContent(wizard)
-                CalibrationStep.PointCaptured -> CalibrationPointCapturedContent(wizard, viewModel)
-                CalibrationStep.Complete -> CalibrationCompleteContent(wizard, viewModel)
-            }
-        }
-    }
-}
-
-@Composable
-private fun CalibrationIntroContent(
-    state: MainUiState,
-    viewModel: MainViewModel,
-    onGpsClick: () -> Unit
-) {
-    val wizard = state.calibrationWizard ?: return
-    Text(
-        text = "I will help GPS line up with this floor plan. You will stand at 2 or more known spots, tap the same spot on the plan, and hold still while I collect GPS. This fixes GPS offset, rotation, and size for this floor.",
-        style = MaterialTheme.typography.bodyMedium
-    )
-    Spacer(modifier = Modifier.height(6.dp))
-    when {
-        !state.gpsEnabled -> {
-            Text(
-                text = "Step 1: turn on GPS. Tap the button below, allow location access, and wait for the blue dot or accuracy readout.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Button(onClick = onGpsClick) {
-                Text("Turn on GPS")
-            }
-        }
-        state.gpsFix == null -> {
-            Text(
-                text = "Waiting for a GPS location. Stand near a window or outside until a blue dot appears on the plan.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        else -> {
-            val existing = state.survey.activeFloor().calibration
-            if (existing != null) {
-                Text(
-                    text = "This floor already has a saved calibration. Continuing will replace it.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-            }
-            Text(
-                text = "GPS is ready. Next, I will ask you to pick two or more spots on the plan.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Button(onClick = viewModel::calibrationStart) {
-                Text("Start calibration")
-            }
-        }
-    }
-    if (wizard.message.isNotBlank() &&
-        wizard.message != "I will help GPS line up with this floor plan."
-    ) {
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = wizard.message,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.error
-        )
-    }
-    if (!state.gpsEnabled && state.gpsStatus.isNotBlank()) {
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = state.gpsStatus,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.error
-        )
-    }
-}
-
-@Composable
-private fun CalibrationPickPointContent(wizard: CalibrationWizardState) {
-    Text(
-        text = wizard.message,
-        style = MaterialTheme.typography.bodyMedium
-    )
-    Spacer(modifier = Modifier.height(6.dp))
-    Text(
-        text = "Saved points: ${wizard.references.size}. Use the map above, zoom with two fingers if needed, then tap the exact spot where you are standing.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-    )
-}
-
-@Composable
-private fun CalibrationCapturingContent(wizard: CalibrationWizardState) {
-    Text(
-        text = wizard.message,
-        style = MaterialTheme.typography.bodyMedium
-    )
-    Text(
-        text = wizard.captureRemainingSeconds.toString(),
-        style = MaterialTheme.typography.displayMedium,
-        fontWeight = FontWeight.Bold,
-        textAlign = TextAlign.Center,
-        modifier = Modifier.fillMaxWidth()
-    )
-    Text(
-        text = "Stay standing on the spot you tapped on the plan. Hold still until the countdown reaches zero.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        textAlign = TextAlign.Center,
-        modifier = Modifier.fillMaxWidth()
-    )
-}
-
-@Composable
-private fun CalibrationPointCapturedContent(
-    wizard: CalibrationWizardState,
-    viewModel: MainViewModel
-) {
-    Text(
-        text = wizard.message,
-        style = MaterialTheme.typography.bodyMedium
-    )
-    Spacer(modifier = Modifier.height(8.dp))
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        OutlinedButton(
-            onClick = viewModel::calibrationAddAnotherPoint,
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
-        ) {
-            Text("Add another point")
-        }
-        Button(
-            onClick = viewModel::calibrationFinish,
-            enabled = wizard.references.size >= 2,
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
-        ) {
-            Text("Finish calibration")
-        }
-    }
-    Spacer(modifier = Modifier.height(6.dp))
-    Text(
-        text = if (wizard.references.size < 2) {
-            "I need at least 2 points. Add another point a few meters away from point 1."
-        } else {
-            "Two points correct shift, rotation, and size. More points help average out GPS noise."
-        },
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-    )
-}
-
-@Composable
-private fun CalibrationCompleteContent(
-    wizard: CalibrationWizardState,
-    viewModel: MainViewModel
-) {
-    Text(
-        text = wizard.message,
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.SemiBold
-    )
-    Spacer(modifier = Modifier.height(6.dp))
-    Text(
-        text = wizard.resultSummary,
-        style = MaterialTheme.typography.bodyMedium
-    )
-    Spacer(modifier = Modifier.height(10.dp))
-    Button(onClick = viewModel::closeCalibrationWizard) {
-        Text("Done")
     }
 }
 
@@ -769,6 +542,7 @@ private fun SurveyControls(
 ) {
     val activeFloor = state.survey.activeFloor()
     val isCustomPlan = activeFloor.floorPlan?.isCustom == true
+    var showGridScaleDialog by remember { mutableStateOf(false) }
     if (isCustomPlan) {
         Row(
             modifier = Modifier
@@ -789,18 +563,37 @@ private fun SurveyControls(
                 enabled = !state.isBusy,
                 label = { Text("Draw walls") }
             )
-            for (type in PlanObjectType.values()) {
-                FilterChip(
-                    selected = state.objectTool == type,
-                    onClick = { viewModel.setObjectTool(type) },
-                    enabled = !state.isBusy,
-                    label = { Text(type.label) }
-                )
-            }
+            FilterChip(
+                selected = state.objectTool == PlanObjectType.Room,
+                onClick = { viewModel.setObjectTool(PlanObjectType.Room) },
+                enabled = !state.isBusy,
+                label = { Text("Room") }
+            )
         }
         if (state.objectTool != null) {
             Spacer(modifier = Modifier.height(4.dp))
             ObjectControls(state = state, viewModel = viewModel, activeFloor = activeFloor)
+        }
+        val plan = activeFloor.floorPlan
+        if (plan != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Grid square: ${formatOneDecimal(plan.gridSquareFeet())} sq ft",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = { showGridScaleDialog = true },
+                    enabled = !state.isBusy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text("Set grid size")
+                }
+            }
         }
         Spacer(modifier = Modifier.height(4.dp))
         GpsControls(state = state, viewModel = viewModel, onGpsClick = onGpsClick)
@@ -876,6 +669,17 @@ private fun SurveyControls(
             modifier = Modifier.padding(top = 8.dp)
         )
     }
+    val planForDialog = activeFloor.floorPlan
+    if (showGridScaleDialog && isCustomPlan && planForDialog != null) {
+        GridScaleDialog(
+            currentSquareFeet = planForDialog.gridSquareFeet(),
+            onDismiss = { showGridScaleDialog = false },
+            onSave = { squareFeet ->
+                viewModel.setGridSquareFeet(squareFeet)
+                showGridScaleDialog = false
+            }
+        )
+    }
 }
 
 @Composable
@@ -885,12 +689,15 @@ private fun ObjectControls(
     activeFloor: FloorData
 ) {
     val selected = activeFloor.objects.firstOrNull { it.id == state.selectedObjectId }
+    var showRenameDialog by remember { mutableStateOf(false) }
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = if (selected != null) {
-                "${selected.type.label} selected on ${activeFloor.name}. Drag it to move, or use Smaller and Larger."
+                val area = activeFloor.floorPlan?.let { selected.areaSquareFeet(it).roundToInt() }
+                val areaText = if (area != null) " (about $area sq ft)" else ""
+                "${selected.displayName()} selected on ${activeFloor.name}$areaText. Drag to move, or use Smaller, Larger, Rename, or Remove."
             } else {
-                "Tap the plan to place a ${state.objectTool?.label ?: "object"}. Tap or drag an existing object to select and move it."
+                "Tap the plan to place a room. Tap or drag an existing room to select and move it."
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -900,32 +707,170 @@ private fun ObjectControls(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 OutlinedButton(
                     onClick = { viewModel.resizeSelectedObject(0.8f) },
                     enabled = !state.isBusy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text("Smaller")
                 }
                 OutlinedButton(
                     onClick = { viewModel.resizeSelectedObject(1.25f) },
                     enabled = !state.isBusy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text("Larger")
                 }
                 OutlinedButton(
+                    onClick = { showRenameDialog = true },
+                    enabled = !state.isBusy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text("Rename")
+                }
+                OutlinedButton(
                     onClick = viewModel::removeSelectedObject,
                     enabled = !state.isBusy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text("Remove")
                 }
             }
         }
     }
+    if (showRenameDialog && selected != null) {
+        RoomNameDialog(
+            currentName = selected.name,
+            onDismiss = { showRenameDialog = false },
+            onSave = { name ->
+                viewModel.renameObject(selected.id, name)
+                showRenameDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun GridScaleDialog(
+    currentSquareFeet: Float,
+    onDismiss: () -> Unit,
+    onSave: (Float) -> Unit
+) {
+    var text by remember(currentSquareFeet) { mutableStateOf(formatOneDecimal(currentSquareFeet)) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Grid square size") },
+        text = {
+            Column {
+                Text(
+                    text = "Enter how many square feet one small grid square represents. Dark lines mark every 5 squares. Changing this rescales the whole plan and room sizes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (preset in listOf(1f, 4f, 9f, 16f)) {
+                        FilterChip(
+                            selected = text.toFloatOrNull() == preset,
+                            onClick = {
+                                text = preset.roundToInt().toString()
+                                error = null
+                            },
+                            label = { Text("${preset.roundToInt()} sq ft") }
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = {
+                        text = it
+                        error = null
+                    },
+                    label = { Text("Square feet per grid square") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                error?.let { message ->
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val value = text.trim().toFloatOrNull()
+                    if (value == null || !value.isFinite() || value <= 0f) {
+                        error = "Enter a number greater than 0."
+                    } else {
+                        onSave(value)
+                    }
+                }
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun RoomNameDialog(
+    currentName: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var text by remember(currentName) { mutableStateOf(currentName) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Name this room") },
+        text = {
+            Column {
+                Text(
+                    text = "Give the room a short name such as Kitchen, Bedroom, or Office. Leave it blank to show Room.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { value ->
+                        if (value.length <= 40) text = value
+                    },
+                    label = { Text("Room name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(text) }) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable
@@ -959,7 +904,6 @@ private fun GpsControls(
             Spacer(modifier = Modifier.weight(1f))
             val fix = state.gpsFix
             val netAccuracy = state.gpsNetworkAccuracy
-            val floorCalibrated = state.survey.activeFloor().calibration != null
             Column(horizontalAlignment = Alignment.End) {
                 if (state.gpsEnabled && fix != null) {
                     Text(
@@ -975,51 +919,23 @@ private fun GpsControls(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (floorCalibrated) {
-                    Text(
-                        text = "Floor calibrated",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
             }
         }
-        if (!state.wallDrawingEnabled && state.objectTool == null) {
+        if (state.gpsEnabled && !state.wallDrawingEnabled && state.objectTool == null) {
             val countdown = state.gpsCountdown
             Spacer(modifier = Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Button(
+                onClick = viewModel::startGpsPlacementCountdown,
+                enabled = state.gpsFix != null && !state.isBusy && countdown == null,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                if (state.gpsEnabled) {
-                    Button(
-                        onClick = viewModel::startGpsPlacementCountdown,
-                        enabled = state.gpsFix != null && !state.isBusy && countdown == null,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            if (countdown != null) {
-                                "Stand still ${countdown.remainingSeconds}s"
-                            } else {
-                                "Place point with GPS"
-                            }
-                        )
+                Text(
+                    if (countdown != null) {
+                        "Stand still ${countdown.remainingSeconds}s"
+                    } else {
+                        "Place point with GPS"
                     }
-                }
-                OutlinedButton(
-                    onClick = viewModel::openCalibrationWizard,
-                    enabled = !state.isBusy,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        if (state.survey.activeFloor().calibration != null) {
-                            "Recalibrate GPS"
-                        } else {
-                            "Calibrate GPS"
-                        }
-                    )
-                }
+                )
             }
         }
         if (state.gpsStatus.isNotBlank()) {
@@ -1032,6 +948,9 @@ private fun GpsControls(
         }
     }
 }
+
+private fun formatOneDecimal(value: Float): String =
+    ((value * 10f).roundToInt() / 10f).toString()
 
 @Composable
 private fun ControlLabel(text: String) {
