@@ -28,6 +28,7 @@ import com.roundsalmon4.heatmap.model.FloorData
 import com.roundsalmon4.heatmap.model.FloorPlan
 import com.roundsalmon4.heatmap.model.GPS_PLAN_WIDTH_METERS
 import com.roundsalmon4.heatmap.model.GpsFix
+import com.roundsalmon4.heatmap.model.METERS_TO_FEET
 import com.roundsalmon4.heatmap.model.NormalizedPoint
 import com.roundsalmon4.heatmap.model.PlanObject
 import com.roundsalmon4.heatmap.model.PlanObjectType
@@ -36,6 +37,7 @@ import com.roundsalmon4.heatmap.model.Survey
 import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.allPoints
 import com.roundsalmon4.heatmap.model.availableSsids
+import com.roundsalmon4.heatmap.model.distanceMeters
 import com.roundsalmon4.heatmap.model.displayName
 import com.roundsalmon4.heatmap.model.gridSquareFeet
 import com.roundsalmon4.heatmap.model.planHeightMeters
@@ -68,6 +70,18 @@ data class GpsCountdownState(
     val totalSeconds: Int,
     val stable: Boolean,
     val detail: String
+)
+
+enum class PlanScaleStep {
+    PickFirst,
+    PickSecond,
+    EnterDistance
+}
+
+data class PlanScaleState(
+    val step: PlanScaleStep = PlanScaleStep.PickFirst,
+    val firstPoint: NormalizedPoint? = null,
+    val secondPoint: NormalizedPoint? = null
 )
 
 private data class GpsSample(
@@ -118,6 +132,7 @@ data class MainUiState(
     val gpsStatus: String = "",
     val gpsCountdown: GpsCountdownState? = null,
     val gpsNetworkAccuracy: Float? = null,
+    val planScale: PlanScaleState? = null,
     val statusMessage: String = "Loading survey...",
     val snackbarMessage: String? = null,
     val availableSsids: List<String> = emptyList(),
@@ -207,7 +222,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectTab(tab: AppTab) {
         if (_uiState.value.selectedTab == tab) return
-        if (tab != AppTab.Survey) stopGpsAssist()
+        if (tab != AppTab.Survey) {
+            cancelPlanScale()
+            stopGpsAssist()
+        }
         AppLog.i("MainViewModel", "Tab selected: $tab")
         _uiState.update { it.copy(selectedTab = tab) }
     }
@@ -234,6 +252,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedTab = AppTab.Heatmap,
                 floorPlanImage = bitmap?.asImageBitmap(),
                 pendingPoint = null,
+                planScale = null,
                 isScanning = false,
                 isImporting = false,
                 wallDrawingEnabled = false,
@@ -323,6 +342,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             heatmapImage = null,
                             heatmapBuilding = false,
                             pendingPoint = null,
+                            planScale = null,
                             isImporting = false,
                             wallDrawingEnabled = false,
                             objectTool = null,
@@ -412,6 +432,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     heatmapImage = null,
                     heatmapBuilding = false,
                     pendingPoint = null,
+                    planScale = null,
                     isScanning = false,
                     isImporting = false,
                     wallDrawingEnabled = true,
@@ -477,6 +498,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     heatmapImage = null,
                     heatmapBuilding = false,
                     pendingPoint = null,
+                    planScale = null,
                     isScanning = false,
                     isImporting = false,
                     wallDrawingEnabled = true,
@@ -515,6 +537,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     survey = updated,
                     floorPlanImage = bitmap,
                     pendingPoint = null,
+                    planScale = null,
                     wallDrawingEnabled = false,
                     objectTool = null,
                     selectedObjectId = null,
@@ -552,6 +575,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 objectTool = null,
                 selectedObjectId = null,
                 pendingPoint = null,
+                planScale = null,
                 gpsCountdown = null,
                 statusMessage = "Tap the plan to place a marker, then tap Measure here."
             )
@@ -601,6 +625,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 objectTool = nextType,
                 selectedObjectId = null,
                 pendingPoint = null,
+                planScale = null,
                 gpsCountdown = null,
                 statusMessage = if (nextType == null) {
                     "Tap the plan to place a marker, then tap Measure here."
@@ -656,6 +681,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 survey = updated,
                 selectedObjectId = placed.id,
                 pendingPoint = null,
+                planScale = null,
                 statusMessage = "Placed a room on ${updatedFloor.name}. Name it, drag it, or use Smaller and Larger."
             )
         }
@@ -754,6 +780,161 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         persistSurvey(updated)
+    }
+
+    fun startPlanScale() {
+        val state = _uiState.value
+        val active = state.survey.activeFloor()
+        val plan = active.floorPlan ?: return
+        if (state.isBusy) return
+        cancelGpsCountdownJob()
+        AppLog.i(
+            "MainViewModel",
+            "Plan scale tool started floor=${active.name} currentWidthMeters=${round2(plan.widthMeters)} currentHeightMeters=${round2(plan.planHeightMeters())}"
+        )
+        _uiState.update {
+            it.copy(
+                wallDrawingEnabled = false,
+                objectTool = null,
+                selectedObjectId = null,
+                pendingPoint = null,
+                gpsCountdown = null,
+                planScale = PlanScaleState(step = PlanScaleStep.PickFirst),
+                statusMessage = "Scale plan: tap the first point of a known distance on the plan."
+            )
+        }
+    }
+
+    private fun handlePlanScaleTap(point: NormalizedPoint) {
+        val state = _uiState.value
+        val active = state.survey.activeFloor()
+        val plan = active.floorPlan ?: return
+        val scaleState = state.planScale ?: return
+        when (scaleState.step) {
+            PlanScaleStep.PickFirst -> {
+                AppLog.i(
+                    "MainViewModel",
+                    "Plan scale first point floor=${active.name} x=${round2(point.x)} y=${round2(point.y)}"
+                )
+                _uiState.update {
+                    it.copy(
+                        planScale = scaleState.copy(
+                            step = PlanScaleStep.PickSecond,
+                            firstPoint = point,
+                            secondPoint = null
+                        ),
+                        statusMessage = "Scale plan: tap the other end of the same distance. A long wall or hallway works best."
+                    )
+                }
+            }
+            PlanScaleStep.PickSecond -> {
+                val first = scaleState.firstPoint
+                if (first == null) {
+                    _uiState.update {
+                        it.copy(
+                            planScale = PlanScaleState(step = PlanScaleStep.PickFirst),
+                            statusMessage = "Scale plan: tap the first point of a known distance on the plan."
+                        )
+                    }
+                    return
+                }
+                val currentDistance = plan.distanceMeters(first, point)
+                if (currentDistance < PLAN_SCALE_MIN_DISTANCE_METERS) {
+                    AppLog.i(
+                        "MainViewModel",
+                        "Plan scale second point rejected floor=${active.name} distanceMeters=${round2(currentDistance)}"
+                    )
+                    _uiState.update {
+                        it.copy(
+                            planScale = scaleState.copy(secondPoint = null),
+                            statusMessage = "Those points are too close together. Tap a second point farther away."
+                        )
+                    }
+                    return
+                }
+                AppLog.i(
+                    "MainViewModel",
+                    "Plan scale second point floor=${active.name} x=${round2(point.x)} y=${round2(point.y)} currentScaleDistanceMeters=${round2(currentDistance)}"
+                )
+                _uiState.update {
+                    it.copy(
+                        planScale = scaleState.copy(
+                            step = PlanScaleStep.EnterDistance,
+                            secondPoint = point
+                        ),
+                        statusMessage = "Scale plan: enter the real distance between the two points."
+                    )
+                }
+            }
+            PlanScaleStep.EnterDistance -> Unit
+        }
+    }
+
+    fun applyPlanScale(enteredMeters: Float): Boolean {
+        val state = _uiState.value
+        val active = state.survey.activeFloor()
+        val plan = active.floorPlan ?: return false
+        val scaleState = state.planScale ?: return false
+        val first = scaleState.firstPoint ?: return false
+        val second = scaleState.secondPoint ?: return false
+        if (state.isBusy || !enteredMeters.isFinite() || enteredMeters <= 0f) return false
+        val currentDistance = plan.distanceMeters(first, second)
+        if (currentDistance < PLAN_SCALE_MIN_DISTANCE_METERS) {
+            AppLog.w(
+                "MainViewModel",
+                "Plan scale rejected floor=${active.name} currentDistanceMeters=${round2(currentDistance)}"
+            )
+            _uiState.update {
+                it.copy(statusMessage = "Those scale points were too close together. Tap Scale plan and pick two points farther apart.")
+            }
+            return false
+        }
+        val ratio = enteredMeters / currentDistance
+        val newWidthMeters = plan.widthMeters * ratio
+        if (!newWidthMeters.isFinite() ||
+            newWidthMeters !in PLAN_SCALE_MIN_WIDTH_METERS..PLAN_SCALE_MAX_WIDTH_METERS
+        ) {
+            AppLog.w(
+                "MainViewModel",
+                "Plan scale rejected floor=${active.name} enteredMeters=${round2(enteredMeters)} ratio=${round2(ratio)} newWidthMeters=${round2(newWidthMeters)}"
+            )
+            _uiState.update {
+                it.copy(statusMessage = "That distance gives an unrealistic plan size. Check the value and try again.")
+            }
+            return false
+        }
+        val newPlan = plan.copy(widthMeters = newWidthMeters)
+        val updated = state.survey.updateActiveFloor { floor -> floor.copy(floorPlan = newPlan) }
+        val widthFeet = newWidthMeters * METERS_TO_FEET
+        val heightFeet = newPlan.planHeightMeters() * METERS_TO_FEET
+        AppLog.i(
+            "MainViewModel",
+            "Plan scale updated floor=${active.name} tappedDistanceMeters=${round2(currentDistance)} enteredDistanceMeters=${round2(enteredMeters)} ratio=${round2(ratio)} widthMeters=${round2(newWidthMeters)} heightMeters=${round2(newPlan.planHeightMeters())} widthFeet=${round2(widthFeet)} heightFeet=${round2(heightFeet)} gridSquareFeet=${round2(newPlan.gridSquareFeet())}"
+        )
+        _uiState.update {
+            it.copy(
+                survey = updated,
+                planScale = null,
+                statusMessage = "Plan scaled to ${formatOneDecimal(widthFeet)} x ${formatOneDecimal(heightFeet)} ft."
+            )
+        }
+        persistSurvey(updated)
+        return true
+    }
+
+    fun cancelPlanScale() {
+        val state = _uiState.value
+        if (state.planScale == null) return
+        AppLog.i(
+            "MainViewModel",
+            "Plan scale tool cancelled floor=${state.survey.activeFloor().name}"
+        )
+        _uiState.update {
+            it.copy(
+                planScale = null,
+                statusMessage = "Plan scale unchanged."
+            )
+        }
     }
 
     private fun formatOneDecimal(value: Float): String =
@@ -892,7 +1073,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onMapTap(point: NormalizedPoint) {
         val state = _uiState.value
-        if (state.isBusy || state.wallDrawingEnabled) return
+        if (state.isBusy) return
+        if (state.planScale != null) {
+            handlePlanScaleTap(point)
+            return
+        }
+        if (state.wallDrawingEnabled) return
         val active = state.survey.activeFloor()
         val objectTool = state.objectTool
         if (objectTool != null) {
@@ -978,6 +1164,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(
                             survey = updated,
                             pendingPoint = null,
+                            planScale = null,
                             isScanning = false,
                             availableSsids = available,
                             effectiveBandFilter = updated.bandFilter,
@@ -1031,6 +1218,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 survey = updated,
                 pendingPoint = null,
+                planScale = null,
                 availableSsids = available,
                 effectiveBandFilter = updated.bandFilter,
                 radiusFraction = radius,
@@ -1287,6 +1475,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 pendingPoint = null,
+                planScale = null,
                 selectedObjectId = null,
                 gpsCountdown = GpsCountdownState(
                     remainingSeconds = total,
@@ -2179,5 +2368,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val MAX_ROOM_NAME_LENGTH = 40
         private const val MIN_GRID_SQUARE_FEET = 0.25f
         private const val MAX_GRID_SQUARE_FEET = 1000f
+        private const val PLAN_SCALE_MIN_DISTANCE_METERS = 0.25f
+        private const val PLAN_SCALE_MIN_WIDTH_METERS = 1f
+        private const val PLAN_SCALE_MAX_WIDTH_METERS = 1000f
     }
 }

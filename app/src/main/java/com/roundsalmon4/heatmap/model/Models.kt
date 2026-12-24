@@ -1,6 +1,7 @@
 package com.roundsalmon4.heatmap.model
 
 import kotlinx.serialization.Serializable
+import kotlin.math.hypot
 import kotlin.math.sqrt
 
 @Serializable
@@ -65,9 +66,18 @@ data class FloorPlan(
 const val GPS_PLAN_WIDTH_METERS = 28f
 const val CUSTOM_PLAN_GRID_CELL_PX = 40
 const val METERS_TO_FEET = 3.2808399f
+const val MIN_ROOM_SAMPLE_POINTS = 3
 
 fun FloorPlan.planHeightMeters(): Float =
     widthMeters * heightPx.toFloat() / widthPx.coerceAtLeast(1).toFloat()
+
+fun FloorPlan.distanceMeters(a: NormalizedPoint, b: NormalizedPoint): Float {
+    val width = widthMeters.coerceAtLeast(0.01f)
+    val height = width * heightPx.toFloat() / widthPx.coerceAtLeast(1).toFloat()
+    val dx = (a.x - b.x) * width
+    val dy = (a.y - b.y) * height
+    return hypot(dx, dy)
+}
 
 fun FloorPlan.gridSquareFeet(): Float {
     val cellMeters = widthMeters * CUSTOM_PLAN_GRID_CELL_PX / widthPx.coerceAtLeast(1).toFloat()
@@ -101,6 +111,16 @@ data class PlanObject(
 )
 
 fun PlanObject.displayName(): String = name.trim().ifBlank { type.label }
+
+fun PlanObject.containsPoint(x: Float, y: Float): Boolean {
+    val halfWidth = width / 2f
+    val halfHeight = height / 2f
+    return x >= this.x - halfWidth && x <= this.x + halfWidth &&
+        y >= this.y - halfHeight && y <= this.y + halfHeight
+}
+
+fun PlanObject.pointCount(points: List<SamplePoint>): Int =
+    points.count { containsPoint(it.x, it.y) }
 
 fun PlanObject.areaSquareFeet(plan: FloorPlan): Float {
     val widthFeet = width * plan.widthMeters * METERS_TO_FEET

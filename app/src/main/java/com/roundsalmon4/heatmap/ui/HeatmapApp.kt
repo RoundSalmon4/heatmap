@@ -61,19 +61,26 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.roundsalmon4.heatmap.AppTab
-import com.roundsalmon4.heatmap.GpsCountdownState
 import com.roundsalmon4.heatmap.MainUiState
 import com.roundsalmon4.heatmap.MainViewModel
+import com.roundsalmon4.heatmap.PlanScaleStep
 import com.roundsalmon4.heatmap.heatmap.HeatmapEngine
 import com.roundsalmon4.heatmap.heatmap.HeatmapPalette
 import com.roundsalmon4.heatmap.model.BandFilter
 import com.roundsalmon4.heatmap.model.FloorData
+import com.roundsalmon4.heatmap.model.FloorPlan
+import com.roundsalmon4.heatmap.model.METERS_TO_FEET
+import com.roundsalmon4.heatmap.model.NormalizedPoint
+import com.roundsalmon4.heatmap.model.MIN_ROOM_SAMPLE_POINTS
 import com.roundsalmon4.heatmap.model.PlanObjectType
 import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.areaSquareFeet
+import com.roundsalmon4.heatmap.model.distanceMeters
 import com.roundsalmon4.heatmap.model.displayName
 import com.roundsalmon4.heatmap.model.gridSquareFeet
 import com.roundsalmon4.heatmap.model.hasBand
+import com.roundsalmon4.heatmap.model.planHeightMeters
+import com.roundsalmon4.heatmap.model.pointCount
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -225,6 +232,13 @@ fun HeatmapApp(viewModel: MainViewModel) {
                     gpsEnabled = state.selectedTab == AppTab.Survey && state.gpsEnabled,
                     gpsFix = state.gpsFix,
                     gpsTrail = state.gpsTrail,
+                    radiusFraction = state.radiusFraction,
+                    scalePointA = if (state.selectedTab == AppTab.Survey) state.planScale?.firstPoint else null,
+                    scalePointB = if (state.selectedTab == AppTab.Survey) state.planScale?.secondPoint else null,
+                    showPlacementCrosshair = state.selectedTab == AppTab.Survey &&
+                        !state.wallDrawingEnabled &&
+                        state.objectTool == null &&
+                        state.planScale == null,
                     onTap = viewModel::onMapTap,
                     onWallStrokeFinished = viewModel::addWallStroke,
                     onObjectMoved = viewModel::moveObject,
@@ -246,43 +260,58 @@ fun HeatmapApp(viewModel: MainViewModel) {
                         .padding(10.dp)
                 )
 
-                if (state.selectedTab == AppTab.Survey) {
-                    val countdown = state.gpsCountdown
-                    if (countdown != null) {
-                        GpsCountdownCard(
-                            countdown = countdown,
-                            onCancel = { viewModel.cancelGpsPlacementCountdown() },
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(top = 74.dp, start = 12.dp, end = 12.dp)
+                if (state.selectedTab == AppTab.Survey && state.planScale != null) {
+                    ScalePlanPanel(
+                        state = state,
+                        viewModel = viewModel,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                    )
+                    val scaleState = state.planScale
+                    val activeFloor = state.survey.activeFloor()
+                    val plan = activeFloor.floorPlan
+                    val first = scaleState?.firstPoint
+                    val second = scaleState?.secondPoint
+                    if (scaleState?.step == PlanScaleStep.EnterDistance &&
+                        plan != null &&
+                        first != null &&
+                        second != null
+                    ) {
+                        PlanScaleDistanceDialog(
+                            plan = plan,
+                            firstPoint = first,
+                            secondPoint = second,
+                            onDismiss = viewModel::cancelPlanScale,
+                            onSave = { meters -> viewModel.applyPlanScale(meters) }
                         )
                     }
-                }
-
-                ControlsPanel(
-                    state = state,
-                    viewModel = viewModel,
-                    onMeasureClick = {
-                        val granted = ContextCompat.checkSelfPermission(
-                            context,
-                            Manifest.permission.ACCESS_FINE_LOCATION
-                        ) == PackageManager.PERMISSION_GRANTED
-                        if (granted) {
-                            viewModel.measureAtPending()
-                        } else {
-                            permissionLauncher.launch(
-                                arrayOf(
-                                    Manifest.permission.ACCESS_FINE_LOCATION,
-                                    Manifest.permission.ACCESS_COARSE_LOCATION
+                } else {
+                    ControlsPanel(
+                        state = state,
+                        viewModel = viewModel,
+                        onMeasureClick = {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.ACCESS_FINE_LOCATION
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                viewModel.measureAtPending()
+                            } else {
+                                permissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
                                 )
-                            )
-                        }
-                    },
-                    onGpsClick = onGpsClick,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                )
+                            }
+                        },
+                        onGpsClick = onGpsClick,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                    )
+                }
             }
         }
     }
@@ -322,45 +351,162 @@ private fun SurveyBadge(state: MainUiState, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun GpsCountdownCard(
-    countdown: GpsCountdownState,
-    onCancel: () -> Unit,
+private fun ScalePlanPanel(
+    state: MainUiState,
+    viewModel: MainViewModel,
     modifier: Modifier = Modifier
 ) {
+    val scaleState = state.planScale ?: return
+    val activeFloor = state.survey.activeFloor()
+    val plan = activeFloor.floorPlan
     Surface(
-        modifier = modifier,
+        modifier = modifier.padding(8.dp),
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.primaryContainer,
-        tonalElevation = 6.dp,
-        shadowElevation = 8.dp
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f),
+        tonalElevation = 4.dp,
+        shadowElevation = 6.dp
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Scale floor plan",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = viewModel::cancelPlanScale) {
+                    Text("Cancel")
+                }
+            }
             Text(
-                text = "Stand still",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onPrimaryContainer
+                text = when (scaleState.step) {
+                    PlanScaleStep.PickFirst -> "Tap the first end of a known distance on the plan. A long wall or hallway gives the best result."
+                    PlanScaleStep.PickSecond -> "Tap the other end of the same distance."
+                    PlanScaleStep.EnterDistance -> "Enter the real distance between the two points."
+                },
+                style = MaterialTheme.typography.bodyMedium
             )
-            Text(
-                text = countdown.remainingSeconds.toString(),
-                style = MaterialTheme.typography.displayMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onPrimaryContainer
-            )
-            Text(
-                text = countdown.detail,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                textAlign = TextAlign.Center
-            )
-            TextButton(onClick = onCancel) {
-                Text("Cancel")
+            if (plan != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Current plan size: ${formatOneDecimal(plan.widthMeters * METERS_TO_FEET)} x ${formatOneDecimal(plan.planHeightMeters() * METERS_TO_FEET)} ft",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (scaleState.step != PlanScaleStep.EnterDistance) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "You can zoom and pan the plan while picking points.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
+}
+
+@Composable
+private fun PlanScaleDistanceDialog(
+    plan: FloorPlan,
+    firstPoint: NormalizedPoint,
+    secondPoint: NormalizedPoint,
+    onDismiss: () -> Unit,
+    onSave: (Float) -> Boolean
+) {
+    var text by remember { mutableStateOf("") }
+    var useFeet by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val currentDistanceMeters = plan.distanceMeters(firstPoint, secondPoint)
+    val pointsTooClose = currentDistanceMeters < 0.25f
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Known distance") },
+        text = {
+            Column {
+                Text(
+                    text = "Enter the real-world distance between the two points you tapped. A longer wall or hallway gives a better result.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = useFeet,
+                        onClick = {
+                            useFeet = true
+                            error = null
+                        },
+                        label = { Text("Feet") }
+                    )
+                    FilterChip(
+                        selected = !useFeet,
+                        onClick = {
+                            useFeet = false
+                            error = null
+                        },
+                        label = { Text("Meters") }
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = {
+                        text = it
+                        error = null
+                    },
+                    label = { Text(if (useFeet) "Real distance in feet" else "Real distance in meters") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "The current scale treats this line as ${formatOneDecimal(currentDistanceMeters)} m (${formatOneDecimal(currentDistanceMeters * METERS_TO_FEET)} ft).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (pointsTooClose) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "These points are too close together. Cancel and tap two points farther apart.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                error?.let { message ->
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !pointsTooClose,
+                onClick = {
+                    val value = text.trim().toFloatOrNull()
+                    if (value == null || !value.isFinite() || value <= 0f) {
+                        error = "Enter a number greater than 0."
+                    } else {
+                        val meters = if (useFeet) value / METERS_TO_FEET else value
+                        if (!onSave(meters)) {
+                            error = "Could not apply that scale. Check the value and the points."
+                        }
+                    }
+                }
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable
@@ -574,18 +720,27 @@ private fun SurveyControls(
             Spacer(modifier = Modifier.height(4.dp))
             ObjectControls(state = state, viewModel = viewModel, activeFloor = activeFloor)
         }
-        val plan = activeFloor.floorPlan
-        if (plan != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Grid square: ${formatOneDecimal(plan.gridSquareFeet())} sq ft",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f)
-                )
+        Spacer(modifier = Modifier.height(4.dp))
+        GpsControls(state = state, viewModel = viewModel, onGpsClick = onGpsClick)
+        Spacer(modifier = Modifier.height(6.dp))
+    }
+    val planInfo = activeFloor.floorPlan
+    if (planInfo != null) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (isCustomPlan) {
+                    "Grid square: ${formatOneDecimal(planInfo.gridSquareFeet())} sq ft"
+                } else {
+                    "Plan: ${formatOneDecimal(planInfo.widthMeters * METERS_TO_FEET)} x ${formatOneDecimal(planInfo.planHeightMeters() * METERS_TO_FEET)} ft"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            if (isCustomPlan) {
                 TextButton(
                     onClick = { showGridScaleDialog = true },
                     enabled = !state.isBusy,
@@ -594,10 +749,14 @@ private fun SurveyControls(
                     Text("Set grid size")
                 }
             }
+            TextButton(
+                onClick = viewModel::startPlanScale,
+                enabled = !state.isBusy,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text("Scale plan")
+            }
         }
-        Spacer(modifier = Modifier.height(4.dp))
-        GpsControls(state = state, viewModel = viewModel, onGpsClick = onGpsClick)
-        Spacer(modifier = Modifier.height(6.dp))
     }
     Text(
         text = state.statusMessage,
@@ -703,6 +862,21 @@ private fun ObjectControls(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         if (selected != null) {
+            val roomPointCount = selected.pointCount(activeFloor.points)
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = if (roomPointCount < MIN_ROOM_SAMPLE_POINTS) {
+                    "Points in this room: $roomPointCount. Add ${MIN_ROOM_SAMPLE_POINTS - roomPointCount} more for better coverage."
+                } else {
+                    "Points in this room: $roomPointCount."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (roomPointCount < MIN_ROOM_SAMPLE_POINTS) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
             Spacer(modifier = Modifier.height(4.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -921,22 +1095,13 @@ private fun GpsControls(
                 }
             }
         }
-        if (state.gpsEnabled && !state.wallDrawingEnabled && state.objectTool == null) {
-            val countdown = state.gpsCountdown
-            Spacer(modifier = Modifier.height(6.dp))
-            Button(
-                onClick = viewModel::startGpsPlacementCountdown,
-                enabled = state.gpsFix != null && !state.isBusy && countdown == null,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                Text(
-                    if (countdown != null) {
-                        "Stand still ${countdown.remainingSeconds}s"
-                    } else {
-                        "Place point with GPS"
-                    }
-                )
-            }
+        if (state.gpsEnabled) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "GPS is a rough guide only. Tap the plan to place points.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
         if (state.gpsStatus.isNotBlank()) {
             Text(

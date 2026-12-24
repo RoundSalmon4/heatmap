@@ -11,8 +11,14 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,6 +36,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -44,13 +51,16 @@ import androidx.compose.ui.unit.sp
 import com.roundsalmon4.heatmap.AppTab
 import com.roundsalmon4.heatmap.model.GPS_PLAN_WIDTH_METERS
 import com.roundsalmon4.heatmap.model.GpsFix
+import com.roundsalmon4.heatmap.model.MIN_ROOM_SAMPLE_POINTS
 import com.roundsalmon4.heatmap.model.NormalizedPoint
 import com.roundsalmon4.heatmap.model.PlanObject
 import com.roundsalmon4.heatmap.model.PlanObjectType
+import com.roundsalmon4.heatmap.model.SamplePoint
 import com.roundsalmon4.heatmap.model.Survey
 import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.bestRssiFor
 import com.roundsalmon4.heatmap.model.displayName
+import com.roundsalmon4.heatmap.model.pointCount
 
 private const val WALL_POINT_MIN_DISTANCE = 0.006f
 
@@ -108,6 +118,10 @@ fun MapCanvas(
     gpsEnabled: Boolean,
     gpsFix: GpsFix?,
     gpsTrail: List<NormalizedPoint>,
+    radiusFraction: Float,
+    scalePointA: NormalizedPoint?,
+    scalePointB: NormalizedPoint?,
+    showPlacementCrosshair: Boolean,
     onTap: (NormalizedPoint) -> Unit,
     onWallStrokeFinished: (List<NormalizedPoint>) -> Unit,
     onObjectMoved: (String, NormalizedPoint) -> Unit,
@@ -314,6 +328,31 @@ fun MapCanvas(
                 nativeCanvas.drawBitmap(heatmap.asAndroidBitmap(), null, target, bitmapPaint)
             }
 
+            val ordered = activeFloor.points.sortedBy { it.order }
+            val screenPoints = ordered.map { currentGeometry.screen(it.x, it.y) }
+            if (tab == AppTab.Survey && screenPoints.isNotEmpty()) {
+                val ringRadius = (radiusFraction * currentGeometry.width).coerceAtLeast(4.dp.toPx())
+                for (point in screenPoints) {
+                    drawCircle(
+                        color = Color(0xFF1E6EF5).copy(alpha = 0.05f),
+                        radius = ringRadius,
+                        center = point
+                    )
+                    drawCircle(
+                        color = Color(0xFF1E6EF5).copy(alpha = 0.32f),
+                        radius = ringRadius,
+                        center = point,
+                        style = Stroke(
+                            width = 1.2.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(
+                                floatArrayOf(6.dp.toPx(), 4.dp.toPx()),
+                                0f
+                            )
+                        )
+                    )
+                }
+            }
+
             val previewPoint = dragPreviewPoint
             val previewId = draggingObjectId
             val displayObjects = if (previewId != null && previewPoint != null) {
@@ -330,6 +369,7 @@ fun MapCanvas(
             drawPlanObjects(
                 objects = displayObjects,
                 selectedObjectId = if (tab == AppTab.Survey) selectedObjectId else null,
+                points = activeFloor.points,
                 geometry = currentGeometry
             )
 
@@ -350,8 +390,6 @@ fun MapCanvas(
                 )
             }
 
-            val ordered = activeFloor.points.sortedBy { it.order }
-            val screenPoints = ordered.map { currentGeometry.screen(it.x, it.y) }
             if (screenPoints.size > 1) {
                 val path = Path().apply {
                     moveTo(screenPoints.first().x, screenPoints.first().y)
@@ -422,6 +460,14 @@ fun MapCanvas(
                 )
             }
 
+            if (tab == AppTab.Survey && (scalePointA != null || scalePointB != null)) {
+                drawPlanScaleOverlay(
+                    first = scalePointA,
+                    second = scalePointB,
+                    geometry = currentGeometry
+                )
+            }
+
             if (tab == AppTab.Survey && !wallDrawingEnabled && pendingPoint != null) {
                 val marker = currentGeometry.screen(pendingPoint.x, pendingPoint.y)
                 drawCircle(color = Color.White.copy(alpha = 0.95f), radius = 12.dp.toPx(), center = marker)
@@ -433,6 +479,10 @@ fun MapCanvas(
                 )
                 drawCircle(color = Color(0xFFF57C00), radius = 5.dp.toPx(), center = marker)
             }
+
+            if (showPlacementCrosshair && tab == AppTab.Survey) {
+                drawPlacementCrosshair()
+            }
         }
 
         if (floorPlan == null) {
@@ -442,12 +492,74 @@ fun MapCanvas(
                 modifier = Modifier.align(Alignment.Center)
             )
         }
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            FilledTonalButton(
+                onClick = { zoom = (zoom * 1.25f).coerceIn(1f, 5f) },
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.size(42.dp)
+            ) {
+                Text("+")
+            }
+            FilledTonalButton(
+                onClick = {
+                    zoom = (zoom / 1.25f).coerceIn(1f, 5f)
+                    if (zoom <= 1.001f) pan = Offset.Zero
+                },
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.size(42.dp)
+            ) {
+                Text("-")
+            }
+            FilledTonalButton(
+                onClick = {
+                    zoom = 1f
+                    pan = Offset.Zero
+                },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text("Reset")
+            }
+        }
+
+        if (showPlacementCrosshair && tab == AppTab.Survey) {
+            val centerOffset = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
+            val centerPoint = geometry?.normalized(centerOffset)
+            FilledTonalButton(
+                onClick = {
+                    if (!currentBusy) {
+                        val currentGeometry = computeMapGeometry(
+                            canvasSize,
+                            planWidth,
+                            planHeight,
+                            zoom,
+                            pan
+                        )
+                        currentGeometry?.normalized(centerOffset)?.let { currentOnTap(it) }
+                    }
+                },
+                enabled = centerPoint != null && !isBusy,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(top = 54.dp)
+            ) {
+                Text("Place at crosshair")
+            }
+        }
     }
 }
 
 private fun DrawScope.drawPlanObjects(
     objects: List<PlanObject>,
     selectedObjectId: String?,
+    points: List<SamplePoint>,
     geometry: MapGeometry
 ) {
     if (objects.isEmpty()) return
@@ -455,6 +567,10 @@ private fun DrawScope.drawPlanObjects(
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         color = android.graphics.Color.rgb(38, 50, 56)
+    }
+    val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
     for (obj in objects) {
         if (obj.type != PlanObjectType.Room) continue
@@ -484,16 +600,36 @@ private fun DrawScope.drawPlanObjects(
                 style = Stroke(width = 1.1.dp.toPx())
             )
         }
+        val roomPointCount = obj.pointCount(points)
         var label = obj.displayName()
         textPaint.textSize = 10.sp.toPx()
+        hintPaint.textSize = 8.sp.toPx()
         val maxTextWidth = (width - 10.dp.toPx()).coerceAtLeast(0f)
         if (maxTextWidth > 0f) {
             while (label.length > 3 && textPaint.measureText(label) > maxTextWidth) {
                 label = label.dropLast(4).trimEnd() + "..."
             }
-            if (textPaint.measureText(label) <= maxTextWidth &&
-                height >= textPaint.textSize + 7.dp.toPx()
-            ) {
+            val nameFits = textPaint.measureText(label) <= maxTextWidth
+            val nameHeight = textPaint.textSize + 4.dp.toPx()
+            val hintHeight = hintPaint.textSize + 4.dp.toPx()
+            if (nameFits && height >= nameHeight + hintHeight + 4.dp.toPx()) {
+                val nameBaseline = center.y - hintPaint.textSize * 0.35f
+                val hintBaseline = center.y + textPaint.textSize * 0.75f
+                drawContext.canvas.nativeCanvas.drawText(label, center.x, nameBaseline, textPaint)
+                val hint = if (roomPointCount < MIN_ROOM_SAMPLE_POINTS) {
+                    "$roomPointCount/$MIN_ROOM_SAMPLE_POINTS pts"
+                } else {
+                    "$roomPointCount pts"
+                }
+                hintPaint.color = if (roomPointCount < MIN_ROOM_SAMPLE_POINTS) {
+                    android.graphics.Color.rgb(198, 40, 40)
+                } else {
+                    android.graphics.Color.rgb(46, 125, 50)
+                }
+                if (hintPaint.measureText(hint) <= maxTextWidth) {
+                    drawContext.canvas.nativeCanvas.drawText(hint, center.x, hintBaseline, hintPaint)
+                }
+            } else if (nameFits && height >= textPaint.textSize + 7.dp.toPx()) {
                 val baseline = center.y - (textPaint.ascent() + textPaint.descent()) / 2f
                 drawContext.canvas.nativeCanvas.drawText(label, center.x, baseline, textPaint)
             }
@@ -529,6 +665,87 @@ private fun planObjectAtPoint(objects: List<PlanObject>, point: NormalizedPoint)
             point.y >= obj.y - halfHeight - padY &&
             point.y <= obj.y + halfHeight + padY
     }
+}
+
+private fun DrawScope.drawPlanScaleOverlay(
+    first: NormalizedPoint?,
+    second: NormalizedPoint?,
+    geometry: MapGeometry
+) {
+    val firstScreen = first?.let { geometry.screen(it.x, it.y) }
+    val secondScreen = second?.let { geometry.screen(it.x, it.y) }
+    if (firstScreen != null && secondScreen != null) {
+        drawLine(
+            color = Color.White.copy(alpha = 0.92f),
+            start = firstScreen,
+            end = secondScreen,
+            strokeWidth = 5.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = Color(0xFFE65100),
+            start = firstScreen,
+            end = secondScreen,
+            strokeWidth = 2.5.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        color = android.graphics.Color.WHITE
+        textSize = 10.sp.toPx()
+    }
+    val endpoints = listOfNotNull(
+        firstScreen?.let { it to "1" },
+        secondScreen?.let { it to "2" }
+    )
+    for ((center, label) in endpoints) {
+        drawCircle(color = Color.White, radius = 11.dp.toPx(), center = center)
+        drawCircle(color = Color(0xFFE65100), radius = 9.dp.toPx(), center = center)
+        val baseline = center.y - (textPaint.ascent() + textPaint.descent()) / 2f
+        drawContext.canvas.nativeCanvas.drawText(label, center.x, baseline, textPaint)
+    }
+}
+
+private fun DrawScope.drawPlacementCrosshair() {
+    val center = Offset(size.width / 2f, size.height / 2f)
+    val gap = 4.dp.toPx()
+    val arm = 12.dp.toPx()
+    val segments = listOf(
+        Offset(center.x - gap - arm, center.y) to Offset(center.x - gap, center.y),
+        Offset(center.x + gap, center.y) to Offset(center.x + gap + arm, center.y),
+        Offset(center.x, center.y - gap - arm) to Offset(center.x, center.y - gap),
+        Offset(center.x, center.y + gap) to Offset(center.x, center.y + gap + arm)
+    )
+    for ((start, end) in segments) {
+        drawLine(
+            color = Color.White,
+            start = start,
+            end = end,
+            strokeWidth = 4.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = Color(0xFF1565C0),
+            start = start,
+            end = end,
+            strokeWidth = 2.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+    drawCircle(
+        color = Color.White,
+        radius = 6.dp.toPx(),
+        center = center,
+        style = Stroke(width = 3.5.dp.toPx())
+    )
+    drawCircle(
+        color = Color(0xFF1565C0),
+        radius = 5.dp.toPx(),
+        center = center,
+        style = Stroke(width = 1.6.dp.toPx())
+    )
 }
 
 private fun DrawScope.drawGpsOverlay(
