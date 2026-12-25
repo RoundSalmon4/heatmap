@@ -63,7 +63,7 @@ class SurveyStore(context: Context) {
             val normalized = normalizeSurvey(survey)
             AppLog.i(
                 "SurveyStore",
-                "Loaded survey name=${normalized.name} floors=${normalized.floors.size} selectedFloorId=${normalized.selectedFloorId} activeFloor=${normalized.activeFloor().name} totalPoints=${normalized.totalPointCount()} selectedSsid=${normalized.selectedSsid} band=${normalized.bandFilter}"
+                "Loaded survey name=${normalized.name} mode=${normalized.mode} style=${normalized.heatmapStyle} floors=${normalized.floors.size} selectedFloorId=${normalized.selectedFloorId} activeFloor=${normalized.activeFloor().name} totalPoints=${normalized.totalPointCount()} selectedSsid=${normalized.selectedSsid} band=${normalized.bandFilter}"
             )
             normalized
         } catch (t: Throwable) {
@@ -122,7 +122,7 @@ class SurveyStore(context: Context) {
             }
             AppLog.i(
                 "SurveyStore",
-                "Saved survey floors=${normalized.floors.size} activeFloor=${normalized.activeFloor().name} totalPoints=${normalized.totalPointCount()} selectedSsid=${normalized.selectedSsid} band=${normalized.bandFilter} bytes=${payload.length}"
+                "Saved survey mode=${normalized.mode} style=${normalized.heatmapStyle} floors=${normalized.floors.size} activeFloor=${normalized.activeFloor().name} totalPoints=${normalized.totalPointCount()} selectedSsid=${normalized.selectedSsid} band=${normalized.bandFilter} bytes=${payload.length}"
             )
             true
         } catch (t: Throwable) {

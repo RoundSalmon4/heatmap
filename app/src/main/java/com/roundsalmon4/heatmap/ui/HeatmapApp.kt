@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,11 +18,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -69,18 +72,27 @@ import com.roundsalmon4.heatmap.heatmap.HeatmapPalette
 import com.roundsalmon4.heatmap.model.BandFilter
 import com.roundsalmon4.heatmap.model.FloorData
 import com.roundsalmon4.heatmap.model.FloorPlan
+import com.roundsalmon4.heatmap.model.HeatmapStyle
 import com.roundsalmon4.heatmap.model.METERS_TO_FEET
 import com.roundsalmon4.heatmap.model.NormalizedPoint
 import com.roundsalmon4.heatmap.model.MIN_ROOM_SAMPLE_POINTS
 import com.roundsalmon4.heatmap.model.PlanObjectType
+import com.roundsalmon4.heatmap.model.RoomReportSummary
+import com.roundsalmon4.heatmap.model.RoomSignalSummary
+import com.roundsalmon4.heatmap.model.SurveyMode
 import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.areaSquareFeet
+import com.roundsalmon4.heatmap.model.buildRoomReport
 import com.roundsalmon4.heatmap.model.distanceMeters
 import com.roundsalmon4.heatmap.model.displayName
 import com.roundsalmon4.heatmap.model.gridSquareFeet
 import com.roundsalmon4.heatmap.model.hasBand
 import com.roundsalmon4.heatmap.model.planHeightMeters
 import com.roundsalmon4.heatmap.model.pointCount
+import com.roundsalmon4.heatmap.model.roomDisplayName
+import com.roundsalmon4.heatmap.model.roomEstimatesFor
+import com.roundsalmon4.heatmap.model.roomNamesFromPoints
+import com.roundsalmon4.heatmap.model.signalQualityLabel
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -90,6 +102,7 @@ fun HeatmapApp(viewModel: MainViewModel) {
     val logLines by viewModel.logLines.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var showLogs by remember { mutableStateOf(false) }
+    var showNewSurveyDialog by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -113,39 +126,20 @@ fun HeatmapApp(viewModel: MainViewModel) {
         if (uri != null) viewModel.importFloorPlan(uri)
     }
 
-    val gpsPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { result ->
-        val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.ACCESS_FINE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
+    val requestMeasure: () -> Unit = {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            viewModel.startGpsAssist()
+            viewModel.measureAtPending()
         } else {
-            viewModel.onGpsPermissionDenied()
-        }
-    }
-
-    val onGpsClick: () -> Unit = {
-        if (state.gpsEnabled) {
-            viewModel.stopGpsAssist()
-        } else {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.ACCESS_FINE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
-            if (granted) {
-                viewModel.startGpsAssist()
-            } else {
-                gpsPermissionLauncher.launch(
-                    arrayOf(
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                        Manifest.permission.ACCESS_COARSE_LOCATION
-                    )
+            permissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
                 )
-            }
+            )
         }
     }
 
@@ -157,12 +151,25 @@ fun HeatmapApp(viewModel: MainViewModel) {
         }
     }
 
+    val roomMode = state.survey.mode == SurveyMode.RoomReport
+    val estimateMode = state.survey.heatmapStyle == HeatmapStyle.RoomEstimate
+    val mapFloor = state.survey.activeFloor()
+    val mapRoomEstimates: Map<String, RoomSignalSummary> = if (estimateMode) {
+        roomEstimatesFor(
+            rooms = mapFloor.objects,
+            points = mapFloor.points,
+            selectedSsid = state.survey.selectedSsid,
+            bandFilter = state.effectiveBandFilter
+        )
+    } else {
+        emptyMap()
+    }
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Text(
-                        text = "Heatmap",
+                        text = if (roomMode) "Room report" else "Heatmap",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -170,7 +177,7 @@ fun HeatmapApp(viewModel: MainViewModel) {
                 actions = {
                     val actionPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                     TextButton(
-                        onClick = viewModel::startBlankPlan,
+                        onClick = { showNewSurveyDialog = true },
                         contentPadding = actionPadding
                     ) {
                         Text("New")
@@ -206,112 +213,106 @@ fun HeatmapApp(viewModel: MainViewModel) {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            TabRow(selectedTabIndex = if (state.selectedTab == AppTab.Heatmap) 0 else 1) {
-                Tab(
-                    selected = state.selectedTab == AppTab.Heatmap,
-                    onClick = { viewModel.selectTab(AppTab.Heatmap) },
-                    text = { Text("Heatmap") }
-                )
-                Tab(
-                    selected = state.selectedTab == AppTab.Survey,
-                    onClick = { viewModel.selectTab(AppTab.Survey) },
-                    text = { Text("Survey") }
-                )
-            }
-            Box(modifier = Modifier.fillMaxSize()) {
-                MapCanvas(
-                    floorPlan = state.floorPlanImage,
-                    heatmap = state.heatmapImage,
-                    survey = state.survey,
-                    pendingPoint = state.pendingPoint,
-                    tab = state.selectedTab,
-                    isBusy = state.isBusy,
-                    wallDrawingEnabled = state.selectedTab == AppTab.Survey && state.wallDrawingEnabled,
-                    objectTool = if (state.selectedTab == AppTab.Survey) state.objectTool else null,
-                    selectedObjectId = if (state.selectedTab == AppTab.Survey) state.selectedObjectId else null,
-                    gpsEnabled = state.selectedTab == AppTab.Survey && state.gpsEnabled,
-                    gpsFix = state.gpsFix,
-                    gpsTrail = state.gpsTrail,
-                    radiusFraction = state.radiusFraction,
-                    scalePointA = if (state.selectedTab == AppTab.Survey) state.planScale?.firstPoint else null,
-                    scalePointB = if (state.selectedTab == AppTab.Survey) state.planScale?.secondPoint else null,
-                    showPlacementCrosshair = state.selectedTab == AppTab.Survey &&
-                        !state.wallDrawingEnabled &&
-                        state.objectTool == null &&
-                        state.planScale == null,
-                    onTap = viewModel::onMapTap,
-                    onWallStrokeFinished = viewModel::addWallStroke,
-                    onObjectMoved = viewModel::moveObject,
+            if (roomMode) {
+                RoomReportScreen(
+                    state = state,
+                    viewModel = viewModel,
+                    onMeasureClick = requestMeasure,
                     modifier = Modifier.fillMaxSize()
                 )
-
-                if (state.heatmapBuilding) {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.TopCenter)
+            } else {
+                TabRow(selectedTabIndex = if (state.selectedTab == AppTab.Heatmap) 0 else 1) {
+                    Tab(
+                        selected = state.selectedTab == AppTab.Heatmap,
+                        onClick = { viewModel.selectTab(AppTab.Heatmap) },
+                        text = { Text("Heatmap") }
+                    )
+                    Tab(
+                        selected = state.selectedTab == AppTab.Survey,
+                        onClick = { viewModel.selectTab(AppTab.Survey) },
+                        text = { Text("Survey") }
                     )
                 }
-
-                SurveyBadge(
-                    state = state,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(10.dp)
-                )
-
-                if (state.selectedTab == AppTab.Survey && state.planScale != null) {
-                    ScalePlanPanel(
-                        state = state,
-                        viewModel = viewModel,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
+                Box(modifier = Modifier.fillMaxSize()) {
+                    MapCanvas(
+                        floorPlan = state.floorPlanImage,
+                        heatmap = state.heatmapImage,
+                        survey = state.survey,
+                        pendingPoint = state.pendingPoint,
+                        tab = state.selectedTab,
+                        isBusy = state.isBusy,
+                        objectTool = if (state.selectedTab == AppTab.Survey) state.objectTool else null,
+                        selectedObjectId = if (state.selectedTab == AppTab.Survey) state.selectedObjectId else null,
+                        gpsEnabled = state.selectedTab == AppTab.Survey && state.gpsEnabled,
+                        gpsFix = state.gpsFix,
+                        gpsTrail = state.gpsTrail,
+                        radiusFraction = state.radiusFraction,
+                        scalePointA = if (state.selectedTab == AppTab.Survey) state.planScale?.firstPoint else null,
+                        scalePointB = if (state.selectedTab == AppTab.Survey) state.planScale?.secondPoint else null,
+                        showPlacementCrosshair = state.selectedTab == AppTab.Survey &&
+                            !estimateMode &&
+                            state.objectTool == null &&
+                            state.planScale == null,
+                        roomEstimates = mapRoomEstimates,
+                        showRoomEstimates = state.selectedTab == AppTab.Heatmap && estimateMode,
+                        onTap = viewModel::onMapTap,
+                        onObjectMoved = viewModel::moveObject,
+                        onObjectResized = viewModel::resizeObjectBounds,
+                        modifier = Modifier.fillMaxSize()
                     )
-                    val scaleState = state.planScale
-                    val activeFloor = state.survey.activeFloor()
-                    val plan = activeFloor.floorPlan
-                    val first = scaleState?.firstPoint
-                    val second = scaleState?.secondPoint
-                    if (scaleState?.step == PlanScaleStep.EnterDistance &&
-                        plan != null &&
-                        first != null &&
-                        second != null
-                    ) {
-                        PlanScaleDistanceDialog(
-                            plan = plan,
-                            firstPoint = first,
-                            secondPoint = second,
-                            verifyOnly = scaleState.verifyOnly,
-                            onDismiss = viewModel::cancelPlanScale,
-                            onSave = { meters -> viewModel.applyPlanScale(meters) }
+
+                    if (state.heatmapBuilding) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.TopCenter)
                         )
                     }
-                } else {
-                    ControlsPanel(
+
+                    SurveyBadge(
                         state = state,
-                        viewModel = viewModel,
-                        onMeasureClick = {
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.ACCESS_FINE_LOCATION
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (granted) {
-                                viewModel.measureAtPending()
-                            } else {
-                                permissionLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                        Manifest.permission.ACCESS_COARSE_LOCATION
-                                    )
-                                )
-                            }
-                        },
-                        onGpsClick = onGpsClick,
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
                     )
+
+                    if (state.selectedTab == AppTab.Survey && state.planScale != null) {
+                        ScalePlanPanel(
+                            state = state,
+                            viewModel = viewModel,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                        )
+                        val scaleState = state.planScale
+                        val activeFloor = state.survey.activeFloor()
+                        val plan = activeFloor.floorPlan
+                        val first = scaleState?.firstPoint
+                        val second = scaleState?.secondPoint
+                        if (scaleState?.step == PlanScaleStep.EnterDistance &&
+                            plan != null &&
+                            first != null &&
+                            second != null
+                        ) {
+                            PlanScaleDistanceDialog(
+                                plan = plan,
+                                firstPoint = first,
+                                secondPoint = second,
+                                verifyOnly = scaleState.verifyOnly,
+                                onDismiss = viewModel::cancelPlanScale,
+                                onSave = { meters -> viewModel.applyPlanScale(meters) }
+                            )
+                        }
+                    } else {
+                        ControlsPanel(
+                            state = state,
+                            viewModel = viewModel,
+                            onMeasureClick = requestMeasure,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                        )
+                    }
                 }
             }
         }
@@ -323,6 +324,542 @@ fun HeatmapApp(viewModel: MainViewModel) {
             onDismiss = { showLogs = false }
         )
     }
+
+    if (showNewSurveyDialog) {
+        NewSurveyDialog(
+            onDismiss = { showNewSurveyDialog = false },
+            onRoomReport = {
+                showNewSurveyDialog = false
+                viewModel.startRoomReport()
+            },
+            onBlankPlan = {
+                showNewSurveyDialog = false
+                viewModel.startBlankPlan()
+            }
+        )
+    }
+}
+
+@Composable
+private fun NewSurveyDialog(
+    onDismiss: () -> Unit,
+    onRoomReport: () -> Unit,
+    onBlankPlan: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("New survey") },
+        text = {
+            Column {
+                Text(
+                    text = "Room by room",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "No floor plan or GPS needed. Name a room, take 2 or 3 readings in it, and get a per-room signal report.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Build a floor plan",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Place, move, and resize room boxes on a grid, then tap sample spots for a heatmap picture.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Starting a new survey replaces the current one.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onRoomReport) {
+                Text("Room by room")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onBlankPlan) {
+                Text("Build floor plan")
+            }
+        }
+    )
+}
+
+@Composable
+private fun RoomReportScreen(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    onMeasureClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val activeFloor = state.survey.activeFloor()
+    val report = buildRoomReport(
+        points = activeFloor.points,
+        selectedSsid = state.survey.selectedSsid,
+        bandFilter = state.effectiveBandFilter
+    )
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding()
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+        ) {
+            Text(
+                text = "Room-by-room report",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "No floor plan needed. Stand in a room, take 2 or 3 readings, then move to the next room. Use a different name for each room, such as Bedroom 1 and Bedroom 2.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            if (report.totalReadings > 0) {
+                OutlinedButton(
+                    onClick = viewModel::convertRoomReportToFloorPlan,
+                    enabled = !state.isBusy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (state.isImporting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text("Turn into floor plan")
+                }
+                Text(
+                    text = "Creates a room box for each room. Drag the boxes to match your home, then open Heatmap for an estimated room heatmap.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+            if (report.totalReadings == 0) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    tonalElevation = 2.dp
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            text = "No readings yet",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Type a room name below, such as Kitchen or Bedroom 1, and tap Measure here. Take 2 or 3 readings in the room, moving a few steps between them, then switch to the next room. Use a different name for each room.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "The report ranks rooms from weakest to strongest signal and suggests where a mesh node or extender could help.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                RoomReportSelectors(state = state, viewModel = viewModel)
+                Spacer(modifier = Modifier.height(8.dp))
+                RoomReportSummaryCard(
+                    report = report,
+                    selectedSsid = state.survey.selectedSsid,
+                    bandLabel = state.effectiveBandFilter.label
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Rooms (weakest first)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                for (room in report.rooms) {
+                    RoomReportCard(
+                        room = room,
+                        selectedSsid = state.survey.selectedSsid,
+                        bandLabel = state.effectiveBandFilter.label
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        RoomReadingControls(
+            state = state,
+            viewModel = viewModel,
+            activeFloor = activeFloor,
+            onMeasureClick = onMeasureClick
+        )
+    }
+}
+
+@Composable
+private fun RoomReportSelectors(state: MainUiState, viewModel: MainViewModel) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ControlLabel("Network")
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (state.availableSsids.isEmpty()) {
+                Text(
+                    text = "No networks yet",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                for (ssid in state.availableSsids) {
+                    FilterChip(
+                        selected = ssid == state.survey.selectedSsid,
+                        onClick = { viewModel.setSelectedSsid(ssid) },
+                        label = {
+                            Text(
+                                text = ssid,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    )
+                }
+            }
+        }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ControlLabel("Band")
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            for (filter in BandFilter.values()) {
+                val selected = state.survey.bandFilter == filter
+                val hasData = filter == BandFilter.All || state.survey.hasBand(filter)
+                FilterChip(
+                    selected = selected,
+                    onClick = { viewModel.setBandFilter(filter) },
+                    label = { Text(filter.label) },
+                    enabled = hasData || selected
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoomReportSummaryCard(
+    report: RoomReportSummary,
+    selectedSsid: String?,
+    bandLabel: String
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        tonalElevation = 2.dp
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Summary",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                val roomCountLabel = if (report.rooms.size == 1) "1 room" else "${report.rooms.size} rooms"
+                val readingCountLabel = if (report.totalReadings == 1) "1 reading" else "${report.totalReadings} readings"
+                Text(
+                    text = "$roomCountLabel, $readingCountLabel",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            val strongest = report.strongestRoom
+            val strongestAverage = strongest?.averageDbm
+            if (strongest != null && strongestAverage != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Strongest: ${strongest.roomName} at ${strongestAverage.roundToInt()} dBm (${signalQualityLabel(strongestAverage)})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = reportSignalColor(strongestAverage)
+                )
+            }
+            val weakest = report.weakestRoom
+            val weakestAverage = weakest?.averageDbm
+            if (weakest != null && weakestAverage != null) {
+                Text(
+                    text = "Weakest: ${weakest.roomName} at ${weakestAverage.roundToInt()} dBm (${signalQualityLabel(weakestAverage)})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = reportSignalColor(weakestAverage)
+                )
+            }
+            if (strongest == null && weakest == null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "No ${selectedSsid ?: "network"} readings for $bandLabel yet.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = report.recommendation,
+                style = MaterialTheme.typography.bodyMedium
+            )
+            if (report.underSampledRooms.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                val underSampledText = report.underSampledRooms.joinToString { room ->
+                    "${room.roomName} (${room.readingCount}/$MIN_ROOM_SAMPLE_POINTS)"
+                }
+                Text(
+                    text = "Add readings: $underSampledText",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoomReportCard(
+    room: RoomSignalSummary,
+    selectedSsid: String?,
+    bandLabel: String
+) {
+    val average = room.averageDbm
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        shape = RoundedCornerShape(14.dp),
+        tonalElevation = 2.dp
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .width(5.dp)
+                        .height(38.dp)
+                        .background(
+                            color = reportSignalColor(average),
+                            shape = RoundedCornerShape(3.dp)
+                        )
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = room.roomName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (room.readingCount == 1) "1 reading" else "${room.readingCount} readings",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    if (average != null) {
+                        Text(
+                            text = "${average.roundToInt()} dBm",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = reportSignalColor(average)
+                        )
+                        Text(
+                            text = "${signalQualityLabel(average)} signal",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = reportSignalColor(average)
+                        )
+                    } else {
+                        Text(
+                            text = "No data",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            val low = room.weakestDbm
+            val high = room.strongestDbm
+            if (average != null && low != null && high != null) {
+                Text(
+                    text = "Range $low to $high dBm, from ${room.matchedCount} of ${room.readingCount} readings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Text(
+                    text = "No ${selectedSsid ?: "network"} readings in this room for $bandLabel.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (!room.hasEnoughReadings) {
+                val remaining = MIN_ROOM_SAMPLE_POINTS - room.readingCount
+                Text(
+                    text = "Add $remaining more ${if (remaining == 1) "reading" else "readings"} for a reliable average.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoomReadingControls(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    activeFloor: FloorData,
+    onMeasureClick: () -> Unit
+) {
+    val roomNames = roomNamesFromPoints(activeFloor.points)
+    val draft = state.roomNameDraft.trim()
+    val draftMatchesExisting = roomNames.any { it.equals(draft, ignoreCase = true) }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
+        tonalElevation = 4.dp,
+        shadowElevation = 6.dp
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            OutlinedTextField(
+                value = state.roomNameDraft,
+                onValueChange = viewModel::setRoomNameDraft,
+                label = { Text("Room name") },
+                placeholder = { Text("For example Kitchen") },
+                singleLine = true,
+                enabled = !state.isScanning,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (draft.isNotBlank() && draftMatchesExisting) {
+                Text(
+                    text = "Adding to existing room. Tap New room to start a different room.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+            if (roomNames.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = !draftMatchesExisting,
+                        onClick = { viewModel.setRoomNameDraft("") },
+                        enabled = !state.isScanning,
+                        label = { Text("New room") }
+                    )
+                    for (name in roomNames) {
+                        val count = activeFloor.points.count {
+                            roomDisplayName(it).equals(name, ignoreCase = true)
+                        }
+                        FilterChip(
+                            selected = draft.equals(name, ignoreCase = true),
+                            onClick = { viewModel.setRoomNameDraft(name) },
+                            enabled = !state.isScanning,
+                            label = { Text("$name ($count)") }
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = onMeasureClick,
+                    enabled = state.roomNameDraft.isNotBlank() && !state.isBusy,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (state.isScanning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text(if (state.isScanning) "Scanning..." else "Measure here")
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(
+                    onClick = viewModel::removeLastPoint,
+                    enabled = activeFloor.points.isNotEmpty() && !state.isBusy
+                ) {
+                    Text("Remove last")
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = state.statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (activeFloor.points.isEmpty()) {
+                Text(
+                    text = "Location permission is needed for Wi-Fi scans, but GPS is not used.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+private fun reportSignalColor(averageDbm: Float?): Color = when {
+    averageDbm == null -> Color(0xFF607D8B)
+    averageDbm >= -60f -> Color(0xFF2E7D32)
+    averageDbm >= -70f -> Color(0xFFEF6C00)
+    else -> Color(0xFFC62828)
 }
 
 @Composable
@@ -343,9 +880,15 @@ private fun SurveyBadge(state: MainUiState, modifier: Modifier = Modifier) {
             )
             val activeFloor = state.survey.activeFloor()
             Text(
-                text = "${activeFloor.name}: ${activeFloor.points.size} points",
+                text = if (state.survey.heatmapStyle == HeatmapStyle.RoomEstimate) {
+                    "${activeFloor.name}: ${activeFloor.points.size} readings, estimated"
+                } else {
+                    "${activeFloor.name}: ${activeFloor.points.size} points"
+                },
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -524,7 +1067,6 @@ private fun ControlsPanel(
     state: MainUiState,
     viewModel: MainViewModel,
     onMeasureClick: () -> Unit,
-    onGpsClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -543,8 +1085,7 @@ private fun ControlsPanel(
                 SurveyControls(
                     state = state,
                     viewModel = viewModel,
-                    onMeasureClick = onMeasureClick,
-                    onGpsClick = onGpsClick
+                    onMeasureClick = onMeasureClick
                 )
             }
         }
@@ -575,12 +1116,14 @@ private fun FloorSwitcher(state: MainUiState, viewModel: MainViewModel) {
                 }
             )
         }
-        TextButton(
-            onClick = viewModel::addFloor,
-            enabled = !state.isBusy,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-        ) {
-            Text("+ Floor")
+        if (state.survey.heatmapStyle != HeatmapStyle.RoomEstimate) {
+            TextButton(
+                onClick = viewModel::addFloor,
+                enabled = !state.isBusy,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text("+ Floor")
+            }
         }
     }
 }
@@ -648,44 +1191,77 @@ private fun HeatmapControls(state: MainUiState, viewModel: MainViewModel) {
         }
     }
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        ControlLabel("Radius")
-        Slider(
-            value = state.radiusFraction,
-            onValueChange = viewModel::setRadiusFraction,
-            onValueChangeFinished = viewModel::commitRadius,
-            valueRange = MainViewModel.MIN_RADIUS..MainViewModel.MAX_RADIUS,
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 6.dp)
-        )
-        Text(
-            text = "${(state.radiusFraction * 100f).roundToInt()}%",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(38.dp),
-            textAlign = TextAlign.End
-        )
+    val estimateMode = state.survey.heatmapStyle == HeatmapStyle.RoomEstimate
+    if (!estimateMode) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ControlLabel("Radius")
+            Slider(
+                value = state.radiusFraction,
+                onValueChange = viewModel::setRadiusFraction,
+                onValueChangeFinished = viewModel::commitRadius,
+                valueRange = MainViewModel.MIN_RADIUS..MainViewModel.MAX_RADIUS,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 6.dp)
+            )
+            Text(
+                text = "${(state.radiusFraction * 100f).roundToInt()}%",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.width(38.dp),
+                textAlign = TextAlign.End
+            )
+        }
     }
 
     val ssid = state.survey.selectedSsid
-    val sampleCount = HeatmapEngine.samplesFor(
-        state.survey,
-        ssid,
-        state.effectiveBandFilter
-    ).size
-    if (ssid == null || sampleCount == 0) {
-        Text(
-            text = "No heatmap data for this selection. Capture points in Survey, load Demo, or change the band filter.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 2.dp)
+    if (estimateMode) {
+        val floor = state.survey.activeFloor()
+        val estimates = roomEstimatesFor(
+            rooms = floor.objects,
+            points = floor.points,
+            selectedSsid = ssid,
+            bandFilter = state.effectiveBandFilter
         )
+        val coveredRooms = estimates.values.count { it.averageDbm != null }
+        val matchedReadings = estimates.values.sumOf { it.matchedCount }
+        if (coveredRooms == 0) {
+            Text(
+                text = "No room readings for this selection. Pick another network or band, or add rooms with readings.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        } else {
+            Text(
+                text = "Estimated room heatmap: each room uses its average reading for the selected network and band, not positions within the room.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+            val roomWord = if (coveredRooms == 1) "room" else "rooms"
+            val readingWord = if (matchedReadings == 1) "reading" else "readings"
+            LegendBar(centerLabel = "$coveredRooms $roomWord from $matchedReadings $readingWord")
+        }
     } else {
-        LegendBar(sampleCount = sampleCount)
+        val sampleCount = HeatmapEngine.samplesFor(
+            state.survey,
+            ssid,
+            state.effectiveBandFilter
+        ).size
+        if (ssid == null || sampleCount == 0) {
+            Text(
+                text = "No heatmap data for this selection. Capture points in Survey, load Demo, or change the band filter.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        } else {
+            LegendBar(centerLabel = "$sampleCount plotted samples")
+        }
     }
 }
 
@@ -693,11 +1269,11 @@ private fun HeatmapControls(state: MainUiState, viewModel: MainViewModel) {
 private fun SurveyControls(
     state: MainUiState,
     viewModel: MainViewModel,
-    onMeasureClick: () -> Unit,
-    onGpsClick: () -> Unit
+    onMeasureClick: () -> Unit
 ) {
     val activeFloor = state.survey.activeFloor()
     val isCustomPlan = activeFloor.floorPlan?.isCustom == true
+    val estimateMode = state.survey.heatmapStyle == HeatmapStyle.RoomEstimate
     var showGridScaleDialog by remember { mutableStateOf(false) }
     if (isCustomPlan) {
         Row(
@@ -707,31 +1283,25 @@ private fun SurveyControls(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            FilterChip(
-                selected = !state.wallDrawingEnabled && state.objectTool == null,
-                onClick = viewModel::setPointMode,
-                enabled = !state.isBusy,
-                label = { Text("Place points") }
-            )
-            FilterChip(
-                selected = state.wallDrawingEnabled,
-                onClick = { viewModel.setWallDrawing(true) },
-                enabled = !state.isBusy,
-                label = { Text("Draw walls") }
-            )
+            if (!estimateMode) {
+                FilterChip(
+                    selected = state.objectTool == null,
+                    onClick = viewModel::setPointMode,
+                    enabled = !state.isBusy,
+                    label = { Text("Place points") }
+                )
+            }
             FilterChip(
                 selected = state.objectTool == PlanObjectType.Room,
                 onClick = { viewModel.setObjectTool(PlanObjectType.Room) },
                 enabled = !state.isBusy,
-                label = { Text("Room") }
+                label = { Text("Add room") }
             )
         }
         if (state.objectTool != null) {
             Spacer(modifier = Modifier.height(4.dp))
             ObjectControls(state = state, viewModel = viewModel, activeFloor = activeFloor)
         }
-        Spacer(modifier = Modifier.height(4.dp))
-        GpsControls(state = state, viewModel = viewModel, onGpsClick = onGpsClick)
         Spacer(modifier = Modifier.height(6.dp))
     }
     val planInfo = activeFloor.floorPlan
@@ -787,35 +1357,7 @@ private fun SurveyControls(
         maxLines = 3,
         overflow = TextOverflow.Ellipsis
     )
-    if (isCustomPlan && state.wallDrawingEnabled) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Drag on the sheet to sketch walls. ${activeFloor.wallStrokes.size} strokes on ${activeFloor.name}.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f)
-            )
-            TextButton(
-                onClick = viewModel::undoLastWallStroke,
-                enabled = activeFloor.wallStrokes.isNotEmpty() && !state.isBusy,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                Text("Undo wall")
-            }
-            TextButton(
-                onClick = viewModel::clearWallStrokes,
-                enabled = activeFloor.wallStrokes.isNotEmpty() && !state.isBusy,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                Text("Clear walls")
-            }
-        }
-    } else {
+    if (!estimateMode && state.objectTool == null) {
         Spacer(modifier = Modifier.height(10.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -871,6 +1413,7 @@ private fun ObjectControls(
     activeFloor: FloorData
 ) {
     val selected = activeFloor.objects.firstOrNull { it.id == state.selectedObjectId }
+    val estimateMode = state.survey.heatmapStyle == HeatmapStyle.RoomEstimate
     var showRenameDialog by remember { mutableStateOf(false) }
     var showSizeDialog by remember { mutableStateOf(false) }
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -878,9 +1421,11 @@ private fun ObjectControls(
             text = if (selected != null) {
                 val area = activeFloor.floorPlan?.let { selected.areaSquareFeet(it).roundToInt() }
                 val areaText = if (area != null) " (about $area sq ft)" else ""
-                "${selected.displayName()} selected on ${activeFloor.name}$areaText. Drag to move, or use Smaller, Larger, Rename, or Remove."
+                "${selected.displayName()} selected on ${activeFloor.name}$areaText. Drag to move, drag the corner handle to resize, or use Size, Rename, or Remove."
+            } else if (estimateMode) {
+                "Drag rooms to match your home. Tap a room to select it, drag to move it, or drag its corner handle to resize. Rename a room to match a scanned room name."
             } else {
-                "Tap the plan to place a room. Tap or drag an existing room to select and move it."
+                "Tap the grid to place a room. Tap a room to select it, drag to move it, or drag its corner handle to resize."
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -903,7 +1448,9 @@ private fun ObjectControls(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -1214,73 +1761,6 @@ private fun RoomNameDialog(
     )
 }
 
-@Composable
-private fun GpsControls(
-    state: MainUiState,
-    viewModel: MainViewModel,
-    onGpsClick: () -> Unit
-) {
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedButton(
-                onClick = onGpsClick,
-                enabled = !state.isBusy,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                Text(if (state.gpsEnabled) "Stop GPS" else "Use GPS")
-            }
-            if (state.gpsEnabled) {
-                OutlinedButton(
-                    onClick = viewModel::reanchorGps,
-                    enabled = state.gpsFix != null && !state.isBusy,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Text("Re-anchor")
-                }
-            }
-            Spacer(modifier = Modifier.weight(1f))
-            val fix = state.gpsFix
-            val netAccuracy = state.gpsNetworkAccuracy
-            Column(horizontalAlignment = Alignment.End) {
-                if (state.gpsEnabled && fix != null) {
-                    Text(
-                        text = "GPS +/-${fix.accuracyMeters.roundToInt()} m",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (state.gpsEnabled && netAccuracy != null) {
-                    Text(
-                        text = "Net +/-${netAccuracy.roundToInt()} m",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-        if (state.gpsEnabled) {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "GPS is a rough guide only. Tap the plan to place points.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        if (state.gpsStatus.isNotBlank()) {
-            Text(
-                text = state.gpsStatus,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 2.dp)
-            )
-        }
-    }
-}
-
 private fun formatOneDecimal(value: Float): String =
     ((value * 10f).roundToInt() / 10f).toString()
 
@@ -1296,7 +1776,7 @@ private fun ControlLabel(text: String) {
 }
 
 @Composable
-private fun LegendBar(sampleCount: Int) {
+private fun LegendBar(centerLabel: String) {
     val colors = HeatmapPalette.legendArgb().map { Color(it) }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -1338,7 +1818,7 @@ private fun LegendBar(sampleCount: Int) {
                 color = Color(0xFF1E88E5)
             )
             Text(
-                text = "$sampleCount plotted samples",
+                text = centerLabel,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

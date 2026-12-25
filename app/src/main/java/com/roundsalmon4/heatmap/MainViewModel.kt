@@ -28,19 +28,25 @@ import com.roundsalmon4.heatmap.model.FloorData
 import com.roundsalmon4.heatmap.model.FloorPlan
 import com.roundsalmon4.heatmap.model.GPS_PLAN_WIDTH_METERS
 import com.roundsalmon4.heatmap.model.GpsFix
+import com.roundsalmon4.heatmap.model.HeatmapStyle
 import com.roundsalmon4.heatmap.model.METERS_TO_FEET
+import com.roundsalmon4.heatmap.model.MIN_ROOM_SAMPLE_POINTS
 import com.roundsalmon4.heatmap.model.NormalizedPoint
 import com.roundsalmon4.heatmap.model.PlanObject
 import com.roundsalmon4.heatmap.model.PlanObjectType
 import com.roundsalmon4.heatmap.model.SamplePoint
 import com.roundsalmon4.heatmap.model.Survey
+import com.roundsalmon4.heatmap.model.SurveyMode
 import com.roundsalmon4.heatmap.model.activeFloor
 import com.roundsalmon4.heatmap.model.allPoints
 import com.roundsalmon4.heatmap.model.availableSsids
 import com.roundsalmon4.heatmap.model.distanceMeters
 import com.roundsalmon4.heatmap.model.displayName
+import com.roundsalmon4.heatmap.model.existingRoomName
 import com.roundsalmon4.heatmap.model.gridSquareFeet
 import com.roundsalmon4.heatmap.model.planHeightMeters
+import com.roundsalmon4.heatmap.model.roomDisplayName
+import com.roundsalmon4.heatmap.model.roomNamesFromPoints
 import com.roundsalmon4.heatmap.model.updateActiveFloor
 import com.roundsalmon4.heatmap.model.withGridSquareFeet
 import com.roundsalmon4.heatmap.wifi.AndroidWifiScanner
@@ -56,9 +62,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 enum class AppTab {
     Heatmap,
@@ -124,7 +132,6 @@ data class MainUiState(
     val pendingPoint: NormalizedPoint? = null,
     val isScanning: Boolean = false,
     val isImporting: Boolean = false,
-    val wallDrawingEnabled: Boolean = false,
     val objectTool: PlanObjectType? = null,
     val selectedObjectId: String? = null,
     val gpsEnabled: Boolean = false,
@@ -134,6 +141,7 @@ data class MainUiState(
     val gpsCountdown: GpsCountdownState? = null,
     val gpsNetworkAccuracy: Float? = null,
     val planScale: PlanScaleState? = null,
+    val roomNameDraft: String = "",
     val statusMessage: String = "Loading survey...",
     val snackbarMessage: String? = null,
     val availableSsids: List<String> = emptyList(),
@@ -183,14 +191,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val started = SystemClock.elapsedRealtime()
             val saved = withContext(Dispatchers.IO) { store.loadSurvey() }
-            if (saved != null && saved.floors.any { it.floorPlan != null }) {
+            if (saved != null && (saved.mode == SurveyMode.RoomReport || saved.floors.any { it.floorPlan != null })) {
                 val resolved = surveyWithResolvedSelection(saved)
                 val active = resolved.activeFloor()
                 AppLog.i(
                     "MainViewModel",
-                    "Restoring saved survey name=${resolved.name} floors=${resolved.floors.size} activeFloor=${active.name} points=${active.points.size}"
+                    "Restoring saved survey name=${resolved.name} mode=${resolved.mode} floors=${resolved.floors.size} activeFloor=${active.name} points=${active.points.size}"
                 )
-                val image = loadFloorPlanBitmap(active.floorPlan)
+                val image = if (resolved.mode == SurveyMode.RoomReport) {
+                    null
+                } else {
+                    loadFloorPlanBitmap(active.floorPlan)
+                }
                 val available = resolved.availableSsids()
                 val radius = active.radiusFraction
                     ?: HeatmapEngine.recommendedRadius(active.points.size)
@@ -202,7 +214,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         availableSsids = available,
                         effectiveBandFilter = resolved.bandFilter,
                         radiusFraction = radius,
+                        roomNameDraft = "",
                         statusMessage = when {
+                            resolved.mode == SurveyMode.RoomReport && active.points.isEmpty() ->
+                                "Room report ready. Type a room name, then tap Measure here."
+                            resolved.mode == SurveyMode.RoomReport ->
+                                "Loaded ${active.points.size} room readings."
+                            resolved.heatmapStyle == HeatmapStyle.RoomEstimate ->
+                                "Loaded estimated room heatmap. Arrange rooms in Survey or review the Heatmap tab."
                             image == null -> "Floor plan image is missing. Import a plan or load Demo."
                             active.points.isEmpty() -> "Tap the plan to place a marker, then measure."
                             else -> "Loaded ${active.points.size} saved points on ${active.name}."
@@ -211,7 +230,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 AppLog.i(
                     "MainViewModel",
-                    "Saved survey restored floors=${resolved.floors.size} activeFloor=${active.name} points=${active.points.size} ssids=${available.size} floorPlanImage=${image != null} elapsedMs=${SystemClock.elapsedRealtime() - started}"
+                    "Saved survey restored mode=${resolved.mode} floors=${resolved.floors.size} activeFloor=${active.name} points=${active.points.size} ssids=${available.size} floorPlanImage=${image != null} elapsedMs=${SystemClock.elapsedRealtime() - started}"
                 )
                 rebuildHeatmap()
             } else {
@@ -254,9 +273,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 floorPlanImage = bitmap?.asImageBitmap(),
                 pendingPoint = null,
                 planScale = null,
+                roomNameDraft = "",
                 isScanning = false,
                 isImporting = false,
-                wallDrawingEnabled = false,
                 objectTool = null,
                 selectedObjectId = null,
                 gpsEnabled = false,
@@ -329,7 +348,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         oldSurvey.copy(
                             name = surveyName,
                             floors = floors,
-                            selectedFloorId = activeBefore.id
+                            selectedFloorId = activeBefore.id,
+                            mode = SurveyMode.FloorPlan,
+                            heatmapStyle = HeatmapStyle.Points
                         )
                     )
                     val active = fresh.activeFloor()
@@ -344,8 +365,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             heatmapBuilding = false,
                             pendingPoint = null,
                             planScale = null,
+                            roomNameDraft = "",
                             isImporting = false,
-                            wallDrawingEnabled = false,
                             objectTool = null,
                             selectedObjectId = null,
                             gpsEnabled = false,
@@ -421,7 +442,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 floors = listOf(floor),
                 selectedFloorId = floorId,
                 selectedSsid = null,
-                bandFilter = BandFilter.All
+                bandFilter = BandFilter.All,
+                mode = SurveyMode.FloorPlan,
+                heatmapStyle = HeatmapStyle.Points
             )
             heatmapJob?.cancel()
             radiusPreviewJob?.cancel()
@@ -434,22 +457,219 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     heatmapBuilding = false,
                     pendingPoint = null,
                     planScale = null,
+                    roomNameDraft = "",
                     isScanning = false,
                     isImporting = false,
-                    wallDrawingEnabled = true,
-                    objectTool = null,
+                    objectTool = PlanObjectType.Room,
                     selectedObjectId = null,
                     gpsCountdown = null,
-                        availableSsids = emptyList(),
+                    availableSsids = emptyList(),
                     effectiveBandFilter = BandFilter.All,
                     radiusFraction = HeatmapEngine.recommendedRadius(0),
-                    statusMessage = "Floor 1 is ready. Drag on the sheet to sketch walls, or use GPS as a guide.",
-                    snackbarMessage = "Blank floor plan ready"
+                    statusMessage = "Floor 1 is ready. Tap the grid to place a room, drag to move it, or use Size to set its dimensions.",
+                    snackbarMessage = "Empty floor grid ready"
                 )
             }
             withContext(Dispatchers.IO) { store.saveSurvey(fresh) }
             deleteUnusedFloorPlanFiles(oldSurvey, fresh)
             AppLog.i("MainViewModel", "Blank custom plan ready floors=${fresh.floors.size} activeFloor=${floor.name} floorPlanImage=true")
+        }
+    }
+
+    fun startRoomReport() {
+        if (_uiState.value.isBusy) {
+            _uiState.update {
+                it.copy(snackbarMessage = "Wait for the current scan to finish.")
+            }
+            return
+        }
+        AppLog.i("MainViewModel", "Start room report requested")
+        viewModelScope.launch {
+            val oldSurvey = _uiState.value.survey
+            stopGpsAssist()
+            val floorId = "rooms"
+            val floor = FloorData(
+                id = floorId,
+                name = "Rooms",
+                floorPlan = null,
+                points = emptyList(),
+                wallStrokes = emptyList(),
+                radiusFraction = null
+            )
+            val fresh = Survey(
+                version = 2,
+                name = "My home",
+                floors = listOf(floor),
+                selectedFloorId = floorId,
+                selectedSsid = null,
+                bandFilter = BandFilter.All,
+                mode = SurveyMode.RoomReport
+            )
+            heatmapJob?.cancel()
+            radiusPreviewJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    survey = fresh,
+                    selectedTab = AppTab.Survey,
+                    floorPlanImage = null,
+                    heatmapImage = null,
+                    heatmapBuilding = false,
+                    pendingPoint = null,
+                    planScale = null,
+                    roomNameDraft = "",
+                    isScanning = false,
+                    isImporting = false,
+                    objectTool = null,
+                    selectedObjectId = null,
+                    gpsEnabled = false,
+                    gpsFix = null,
+                    gpsTrail = emptyList(),
+                    gpsStatus = "",
+                    gpsCountdown = null,
+                    availableSsids = emptyList(),
+                    effectiveBandFilter = BandFilter.All,
+                    radiusFraction = HeatmapEngine.recommendedRadius(0),
+                    statusMessage = "Room-by-room report ready. Type a room name, then tap Measure here.",
+                    snackbarMessage = "Room-by-room report started"
+                )
+            }
+            withContext(Dispatchers.IO) { store.saveSurvey(fresh) }
+            deleteUnusedFloorPlanFiles(oldSurvey, fresh)
+            AppLog.i("MainViewModel", "Room report survey ready floorId=$floorId readings=0")
+        }
+    }
+
+    fun convertRoomReportToFloorPlan() {
+        val state = _uiState.value
+        if (state.survey.mode != SurveyMode.RoomReport || state.isBusy) return
+        val active = state.survey.activeFloor()
+        val points = active.points.sortedBy { it.order }
+        if (points.isEmpty()) {
+            _uiState.update {
+                it.copy(statusMessage = "Take at least one room reading before turning it into a floor plan.")
+            }
+            return
+        }
+        val roomNames = roomNamesFromPoints(points)
+        val oldSurvey = state.survey
+        AppLog.i(
+            "MainViewModel",
+            "Room report conversion requested rooms=${roomNames.size} readings=${points.size}"
+        )
+        _uiState.update {
+            it.copy(
+                isImporting = true,
+                statusMessage = "Building a floor plan from your room readings..."
+            )
+        }
+        viewModelScope.launch {
+            val floorId = newFloorId()
+            val plan = customFloorPlan(floorId)
+            val bitmap = withContext(Dispatchers.IO) {
+                importer.prepareCustomFloorPlan(plan.fileName, plan.widthPx, plan.heightPx)
+            }
+            if (bitmap == null) {
+                AppLog.e("MainViewModel", "Could not create floor plan image for room estimate")
+                _uiState.update {
+                    it.copy(
+                        isImporting = false,
+                        statusMessage = "Could not create the floor plan. Try again.",
+                        snackbarMessage = "Could not create floor plan"
+                    )
+                }
+                return@launch
+            }
+            val roomObjects = seedRoomObjects(roomNames)
+            val roomByName = roomObjects.associateBy { it.name.trim().lowercase() }
+            val placedPoints = points.map { point ->
+                val room = roomByName[roomDisplayName(point).trim().lowercase()]
+                if (room != null) point.copy(x = room.x, y = room.y) else point
+            }
+            val newFloor = FloorData(
+                id = floorId,
+                name = "Floor 1",
+                floorPlan = plan,
+                points = placedPoints,
+                wallStrokes = emptyList(),
+                radiusFraction = active.radiusFraction,
+                objects = roomObjects
+            )
+            val fresh = surveyWithResolvedSelection(
+                Survey(
+                    version = 2,
+                    name = oldSurvey.name,
+                    floors = listOf(newFloor),
+                    selectedFloorId = floorId,
+                    selectedSsid = oldSurvey.selectedSsid,
+                    bandFilter = oldSurvey.bandFilter,
+                    mode = SurveyMode.FloorPlan,
+                    heatmapStyle = HeatmapStyle.RoomEstimate
+                )
+            )
+            heatmapJob?.cancel()
+            radiusPreviewJob?.cancel()
+            val resolvedActive = fresh.activeFloor()
+            _uiState.update {
+                it.copy(
+                    survey = fresh,
+                    selectedTab = AppTab.Survey,
+                    floorPlanImage = bitmap.asImageBitmap(),
+                    heatmapImage = null,
+                    heatmapBuilding = false,
+                    pendingPoint = null,
+                    planScale = null,
+                    roomNameDraft = "",
+                    isScanning = false,
+                    isImporting = false,
+                    objectTool = PlanObjectType.Room,
+                    selectedObjectId = null,
+                    gpsEnabled = false,
+                    gpsFix = null,
+                    gpsTrail = emptyList(),
+                    gpsStatus = "",
+                    gpsCountdown = null,
+                    availableSsids = fresh.availableSsids(),
+                    effectiveBandFilter = fresh.bandFilter,
+                    radiusFraction = resolvedActive.radiusFraction ?: HeatmapEngine.recommendedRadius(0),
+                    statusMessage = "Floor 1 is ready with ${roomObjects.size} rooms. Drag rooms to match your home, then open Heatmap for the estimated room heatmap.",
+                    snackbarMessage = "Floor plan created from room readings"
+                )
+            }
+            withContext(Dispatchers.IO) { store.saveSurvey(fresh) }
+            deleteUnusedFloorPlanFiles(oldSurvey, fresh)
+            AppLog.i(
+                "MainViewModel",
+                "Room report converted floorId=$floorId floor=${newFloor.name} rooms=${roomObjects.size} readings=${placedPoints.size} ssid=${fresh.selectedSsid} band=${fresh.bandFilter} style=${fresh.heatmapStyle}"
+            )
+        }
+    }
+
+    private fun seedRoomObjects(roomNames: List<String>): List<PlanObject> {
+        val count = roomNames.size.coerceAtLeast(1)
+        val columns = ceil(sqrt(count.toDouble())).toInt().coerceAtLeast(1)
+        val rows = ceil(count.toDouble() / columns.toDouble()).toInt().coerceAtLeast(1)
+        val gap = 0.03f
+        val availableWidth = 0.92f - gap * (columns - 1)
+        val availableHeight = 0.92f - gap * (rows - 1)
+        val roomWidth = minOf(0.28f, availableWidth / columns).coerceAtLeast(0.06f)
+        val roomHeight = minOf(0.24f, availableHeight / rows).coerceAtLeast(0.06f)
+        val gridWidth = columns * roomWidth + gap * (columns - 1)
+        val gridHeight = rows * roomHeight + gap * (rows - 1)
+        val startX = ((1f - gridWidth) / 2f).coerceAtLeast(0.02f)
+        val startY = ((1f - gridHeight) / 2f).coerceAtLeast(0.02f)
+        val now = System.currentTimeMillis()
+        return roomNames.mapIndexed { index, name ->
+            val column = index % columns
+            val row = index / columns
+            PlanObject(
+                id = "obj-$now-${index + 1}",
+                type = PlanObjectType.Room,
+                x = startX + roomWidth / 2f + column * (roomWidth + gap),
+                y = startY + roomHeight / 2f + row * (roomHeight + gap),
+                width = roomWidth,
+                height = roomHeight,
+                name = name
+            )
         }
     }
 
@@ -486,7 +706,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val updated = surveyWithResolvedSelection(
                 state.survey.copy(
                     floors = state.survey.floors + floor,
-                    selectedFloorId = floorId
+                    selectedFloorId = floorId,
+                    mode = SurveyMode.FloorPlan
                 )
             )
             heatmapJob?.cancel()
@@ -500,16 +721,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     heatmapBuilding = false,
                     pendingPoint = null,
                     planScale = null,
+                    roomNameDraft = "",
                     isScanning = false,
                     isImporting = false,
-                    wallDrawingEnabled = true,
-                    objectTool = null,
+                    objectTool = PlanObjectType.Room,
                     selectedObjectId = null,
                     gpsCountdown = null,
-                        availableSsids = updated.availableSsids(),
+                    availableSsids = updated.availableSsids(),
                     effectiveBandFilter = updated.bandFilter,
                     radiusFraction = HeatmapEngine.recommendedRadius(0),
-                    statusMessage = "$floorName is ready. Drag on the sheet to sketch walls, or use GPS as a guide.",
+                    statusMessage = "$floorName is ready. Tap the grid to place a room, drag to move it, or use Size to set its dimensions.",
                     snackbarMessage = "$floorName added"
                 )
             }
@@ -539,7 +760,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     floorPlanImage = bitmap,
                     pendingPoint = null,
                     planScale = null,
-                    wallDrawingEnabled = false,
                     objectTool = null,
                     selectedObjectId = null,
                     gpsCountdown = null,
@@ -562,9 +782,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val active = state.survey.activeFloor()
         if (active.floorPlan?.isCustom != true || state.isBusy) return
-        if (!state.wallDrawingEnabled && state.objectTool == null && state.gpsCountdown == null) {
-            return
-        }
+        if (state.survey.heatmapStyle == HeatmapStyle.RoomEstimate) return
+        if (state.objectTool == null && state.gpsCountdown == null) return
         cancelGpsCountdownJob()
         AppLog.i(
             "MainViewModel",
@@ -572,7 +791,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         _uiState.update {
             it.copy(
-                wallDrawingEnabled = false,
                 objectTool = null,
                 selectedObjectId = null,
                 pendingPoint = null,
@@ -583,55 +801,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setWallDrawing(enabled: Boolean) {
-        val state = _uiState.value
-        val active = state.survey.activeFloor()
-        if (active.floorPlan?.isCustom != true || state.isBusy) return
-        if (state.wallDrawingEnabled == enabled && !enabled) return
-        cancelGpsCountdownJob()
-        AppLog.i(
-            "MainViewModel",
-            "Wall drawing mode enabled=$enabled floor=${active.name} strokes=${active.wallStrokes.size}"
-        )
-        _uiState.update {
-            it.copy(
-                wallDrawingEnabled = enabled,
-                objectTool = null,
-                selectedObjectId = null,
-                gpsCountdown = null,
-                pendingPoint = if (enabled) null else it.pendingPoint,
-                statusMessage = if (enabled) {
-                    "Drag on the sheet to draw walls. Switch to Place points when done."
-                } else {
-                    "Tap the plan to place a marker, then tap Measure here."
-                }
-            )
-        }
-    }
-
     fun setObjectTool(type: PlanObjectType?) {
         val state = _uiState.value
         val active = state.survey.activeFloor()
         if (active.floorPlan?.isCustom != true || state.isBusy) return
         if (type != null && type != PlanObjectType.Room) return
+        if (state.objectTool == type && type != null) return
         cancelGpsCountdownJob()
-        val nextType = if (type != null && state.objectTool == type) null else type
         AppLog.i(
             "MainViewModel",
-            "Plan object tool selected type=${nextType?.label ?: "None"} floor=${active.name} objects=${active.objects.size}"
+            "Plan object tool selected type=${type?.label ?: "None"} floor=${active.name} objects=${active.objects.size}"
         )
         _uiState.update {
             it.copy(
-                wallDrawingEnabled = false,
-                objectTool = nextType,
+                objectTool = type,
                 selectedObjectId = null,
                 pendingPoint = null,
                 planScale = null,
                 gpsCountdown = null,
-                statusMessage = if (nextType == null) {
+                statusMessage = if (type == null) {
                     "Tap the plan to place a marker, then tap Measure here."
                 } else {
-                    "Tap the plan to place a room. Tap an existing room to select it."
+                    "Tap the grid to place a room. Tap a room to select it, drag to move it, or drag its corner handle to resize."
                 }
             )
         }
@@ -651,7 +842,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     selectedObjectId = hit.id,
-                    statusMessage = "$label selected on ${active.name}. Drag to move, or use Smaller, Larger, Rename, or Remove."
+                    statusMessage = if (state.survey.heatmapStyle == HeatmapStyle.RoomEstimate) {
+                        "$label selected on ${active.name}. Drag to move, drag the corner handle to resize, or rename it to match a scanned room."
+                    } else {
+                        "$label selected on ${active.name}. Drag to move, drag the corner handle to resize, or use Size, Rename, or Remove."
+                    }
                 )
             }
             return
@@ -683,7 +878,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedObjectId = placed.id,
                 pendingPoint = null,
                 planScale = null,
-                statusMessage = "Placed a room on ${updatedFloor.name}. Name it, drag it, or use Smaller and Larger."
+                statusMessage = "Placed a room on ${updatedFloor.name}. Drag to move it, drag the corner handle to resize, or use Size."
             )
         }
         persistSurvey(updated)
@@ -723,6 +918,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         persistSurvey(updated)
     }
 
+    fun resizeObjectBounds(
+        objectId: String,
+        centerX: Float,
+        centerY: Float,
+        width: Float,
+        height: Float
+    ) {
+        val state = _uiState.value
+        val active = state.survey.activeFloor()
+        if (active.floorPlan?.isCustom != true || state.isBusy) return
+        val target = active.objects.firstOrNull { it.id == objectId } ?: return
+        if (!width.isFinite() || !height.isFinite() || !centerX.isFinite() || !centerY.isFinite()) return
+        val minDimension = minObjectDimension(target.type)
+        val clampedWidth = width.coerceIn(minDimension, MAX_OBJECT_DIMENSION)
+        val clampedHeight = height.coerceIn(minDimension, MAX_OBJECT_DIMENSION)
+        val x = centerX.coerceIn(clampedWidth / 2f, 1f - clampedWidth / 2f)
+        val y = centerY.coerceIn(clampedHeight / 2f, 1f - clampedHeight / 2f)
+        if (abs(x - target.x) < 0.0005f && abs(y - target.y) < 0.0005f &&
+            abs(clampedWidth - target.width) < 0.0005f && abs(clampedHeight - target.height) < 0.0005f
+        ) {
+            return
+        }
+        val resized = target.copy(x = x, y = y, width = clampedWidth, height = clampedHeight)
+        val updated = state.survey.updateActiveFloor { floor ->
+            floor.copy(objects = floor.objects.map { if (it.id == resized.id) resized else it })
+        }
+        val label = resized.displayName()
+        AppLog.i(
+            "MainViewModel",
+            "Plan object resized type=${resized.type.label} id=${resized.id} name=${resized.name} floor=${active.name} scale=corner width=${resized.width} height=${resized.height}"
+        )
+        _uiState.update {
+            it.copy(
+                survey = updated,
+                selectedObjectId = resized.id,
+                statusMessage = "$label resized on ${active.name}."
+            )
+        }
+        persistSurvey(updated)
+    }
+
     fun renameObject(objectId: String, name: String) {
         val state = _uiState.value
         val active = state.survey.activeFloor()
@@ -738,13 +974,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
+        val oldDisplayName = target.displayName()
+        val newDisplayName = trimmed.ifBlank { PlanObjectType.Room.label }
+        val estimateMode = state.survey.heatmapStyle == HeatmapStyle.RoomEstimate
+        if (estimateMode && active.objects.any { other ->
+                other.id != target.id && other.displayName().equals(newDisplayName, ignoreCase = true)
+            }
+        ) {
+            _uiState.update {
+                it.copy(
+                    selectedObjectId = target.id,
+                    statusMessage = "Room name already in use. Pick a unique name, such as Bedroom 1 or Bedroom 2."
+                )
+            }
+            return
+        }
         val renamed = target.copy(name = trimmed)
         val updated = state.survey.updateActiveFloor { floor ->
-            floor.copy(objects = floor.objects.map { if (it.id == renamed.id) renamed else it })
+            floor.copy(
+                objects = floor.objects.map { if (it.id == renamed.id) renamed else it },
+                points = if (estimateMode && oldDisplayName != newDisplayName) {
+                    floor.points.map { point ->
+                        if (roomDisplayName(point).equals(oldDisplayName, ignoreCase = true)) {
+                            point.copy(label = newDisplayName)
+                        } else {
+                            point
+                        }
+                    }
+                } else {
+                    floor.points
+                }
+            )
         }
         AppLog.i(
             "MainViewModel",
-            "Plan object renamed type=${renamed.type.label} id=${renamed.id} floor=${active.name} name=${renamed.name}"
+            "Plan object renamed type=${renamed.type.label} id=${renamed.id} floor=${active.name} name=${renamed.name} oldName=$oldDisplayName labelSync=$estimateMode"
         )
         _uiState.update {
             it.copy(
@@ -799,7 +1063,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         _uiState.update {
             it.copy(
-                wallDrawingEnabled = false,
                 objectTool = null,
                 selectedObjectId = null,
                 pendingPoint = null,
@@ -913,6 +1176,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     planScale = null,
+                    objectTool = if (state.survey.heatmapStyle == HeatmapStyle.RoomEstimate) {
+                        PlanObjectType.Room
+                    } else {
+                        it.objectTool
+                    },
                     statusMessage = "Check: plan shows ${formatOneDecimal(currentDistance * METERS_TO_FEET)} ft, you measured ${formatOneDecimal(enteredMeters * METERS_TO_FEET)} ft (${formatOneDecimal(absError)}% off). $verdict"
                 )
             }
@@ -944,6 +1212,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 survey = updated,
                 planScale = null,
+                objectTool = if (state.survey.heatmapStyle == HeatmapStyle.RoomEstimate) {
+                    PlanObjectType.Room
+                } else {
+                    it.objectTool
+                },
                 statusMessage = "Plan scaled to ${formatOneDecimal(widthFeet)} x ${formatOneDecimal(heightFeet)} ft."
             )
         }
@@ -961,6 +1234,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 planScale = null,
+                objectTool = if (state.survey.heatmapStyle == HeatmapStyle.RoomEstimate) {
+                    PlanObjectType.Room
+                } else {
+                    it.objectTool
+                },
                 statusMessage = "Plan scale unchanged."
             )
         }
@@ -1136,74 +1414,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         else -> 0.04f
     }
 
-    fun addWallStroke(points: List<NormalizedPoint>) {
-        val state = _uiState.value
-        val active = state.survey.activeFloor()
-        if (active.floorPlan?.isCustom != true || points.size < 2) return
-        val updated = state.survey.updateActiveFloor { floor ->
-            floor.copy(wallStrokes = floor.wallStrokes + listOf(points))
-        }
-        val activeUpdated = updated.activeFloor()
-        AppLog.i(
-            "MainViewModel",
-            "Wall stroke added floor=${activeUpdated.name} points=${points.size} strokes=${activeUpdated.wallStrokes.size}"
-        )
-        _uiState.update {
-            it.copy(
-                survey = updated,
-                statusMessage = "Wall stroke added on ${activeUpdated.name}. ${activeUpdated.wallStrokes.size} strokes on the plan."
-            )
-        }
-        persistSurvey(updated)
-    }
-
-    fun undoLastWallStroke() {
-        val state = _uiState.value
-        val active = state.survey.activeFloor()
-        if (active.floorPlan?.isCustom != true || active.wallStrokes.isEmpty()) return
-        val updated = state.survey.updateActiveFloor { floor ->
-            floor.copy(wallStrokes = floor.wallStrokes.dropLast(1))
-        }
-        val remaining = updated.activeFloor().wallStrokes.size
-        AppLog.i("MainViewModel", "Wall stroke removed floor=${active.name} remaining=$remaining")
-        _uiState.update {
-            it.copy(
-                survey = updated,
-                statusMessage = "Removed last wall stroke on ${active.name}. $remaining remaining."
-            )
-        }
-        persistSurvey(updated)
-    }
-
-    fun clearWallStrokes() {
-        val state = _uiState.value
-        val active = state.survey.activeFloor()
-        if (active.floorPlan?.isCustom != true || active.wallStrokes.isEmpty()) return
-        val updated = state.survey.updateActiveFloor { floor -> floor.copy(wallStrokes = emptyList()) }
-        AppLog.i("MainViewModel", "Wall strokes cleared floor=${active.name} count=${active.wallStrokes.size}")
-        _uiState.update {
-            it.copy(
-                survey = updated,
-                statusMessage = "All wall strokes cleared on ${active.name}."
-            )
-        }
-        persistSurvey(updated)
-    }
-
     fun onMapTap(point: NormalizedPoint) {
         val state = _uiState.value
         if (state.isBusy) return
+        if (state.survey.mode == SurveyMode.RoomReport) return
         if (state.planScale != null) {
             handlePlanScaleTap(point)
             return
         }
-        if (state.wallDrawingEnabled) return
         val active = state.survey.activeFloor()
         val objectTool = state.objectTool
         if (objectTool != null) {
             handleObjectTap(point, objectTool)
             return
         }
+        if (state.survey.heatmapStyle == HeatmapStyle.RoomEstimate) return
         cancelGpsCountdownJob()
         AppLog.i(
             "MainViewModel",
@@ -1231,10 +1456,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setRoomNameDraft(name: String) {
+        if (name.length > MAX_ROOM_NAME_LENGTH) return
+        _uiState.update { it.copy(roomNameDraft = name) }
+    }
+
     fun measureAtPending() {
         val state = _uiState.value
+        if (state.survey.mode == SurveyMode.RoomReport) {
+            measureRoomReading()
+            return
+        }
+        if (state.survey.heatmapStyle == HeatmapStyle.RoomEstimate) return
         val pending = state.pendingPoint
-        if (state.wallDrawingEnabled) return
         if (pending == null) {
             _uiState.update {
                 it.copy(statusMessage = "Tap the plan first to place the marker for this measurement.")
@@ -1317,10 +1551,105 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun measureRoomReading() {
+        val state = _uiState.value
+        if (state.isScanning || state.isImporting) return
+        val cleaned = state.roomNameDraft.trim().replace(Regex("\\s+"), " ").take(MAX_ROOM_NAME_LENGTH)
+        if (cleaned.isBlank()) {
+            _uiState.update {
+                it.copy(statusMessage = "Enter a room name first, then tap Measure here.")
+            }
+            return
+        }
+        val activeBefore = state.survey.activeFloor()
+        val roomName = existingRoomName(activeBefore.points, cleaned) ?: cleaned
+        AppLog.i(
+            "MainViewModel",
+            "Room reading requested room=$roomName readings=${activeBefore.points.size}"
+        )
+        _uiState.update {
+            it.copy(
+                isScanning = true,
+                roomNameDraft = roomName,
+                statusMessage = "Scanning in $roomName. Hold still."
+            )
+        }
+        viewModelScope.launch {
+            when (val outcome = scanner.scanOnce()) {
+                is ScanOutcome.Success -> {
+                    val now = System.currentTimeMillis()
+                    val currentState = _uiState.value
+                    val currentSurvey = currentState.survey
+                    val currentFloor = currentSurvey.activeFloor()
+                    val latestRoom = existingRoomName(currentFloor.points, roomName) ?: roomName
+                    val nextOrder = (currentFloor.points.maxOfOrNull { it.order } ?: 0) + 1
+                    val point = SamplePoint(
+                        id = "room-$now",
+                        order = nextOrder,
+                        x = 0.5f,
+                        y = 0.5f,
+                        timestampMs = now,
+                        observations = outcome.observations,
+                        label = latestRoom
+                    )
+                    val updated = surveyWithResolvedSelection(
+                        currentSurvey.updateActiveFloor { floor ->
+                            floor.copy(points = floor.points + point)
+                        }
+                    )
+                    val active = updated.activeFloor()
+                    val available = updated.availableSsids()
+                    val roomReadings = active.points.count {
+                        roomDisplayName(it).equals(latestRoom, ignoreCase = true)
+                    }
+                    val roomHint = if (roomReadings < MIN_ROOM_SAMPLE_POINTS) {
+                        "Add ${MIN_ROOM_SAMPLE_POINTS - roomReadings} more for a reliable room average."
+                    } else {
+                        "This room has enough readings."
+                    }
+                    _uiState.update {
+                        it.copy(
+                            survey = updated,
+                            pendingPoint = null,
+                            planScale = null,
+                            isScanning = false,
+                            roomNameDraft = latestRoom,
+                            availableSsids = available,
+                            effectiveBandFilter = updated.bandFilter,
+                            radiusFraction = HeatmapEngine.recommendedRadius(active.points.size),
+                            statusMessage = "Saved $roomReadings ${if (roomReadings == 1) "reading" else "readings"} in $latestRoom with ${outcome.observations.size} networks (${outcome.elapsedMs} ms). $roomHint",
+                            snackbarMessage = "Reading saved in $latestRoom"
+                        )
+                    }
+                    AppLog.i(
+                        "MainViewModel",
+                        "Room reading saved room=$latestRoom roomReadings=$roomReadings totalReadings=${active.points.size} order=$nextOrder observations=${outcome.observations.size} selectedSsid=${updated.selectedSsid} triggered=${outcome.triggered} elapsedMs=${outcome.elapsedMs} raw=${outcome.rawCount}"
+                    )
+                    withContext(Dispatchers.IO) { store.saveSurvey(updated) }
+                }
+
+                is ScanOutcome.Failure -> {
+                    AppLog.w(
+                        "MainViewModel",
+                        "Room reading failed room=$roomName code=${outcome.code} message=${outcome.message}"
+                    )
+                    _uiState.update {
+                        it.copy(
+                            isScanning = false,
+                            statusMessage = outcome.message,
+                            snackbarMessage = outcome.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun removeLastPoint() {
         val state = _uiState.value
         val activeBefore = state.survey.activeFloor()
         if (state.isBusy || activeBefore.points.isEmpty()) return
+        val removedPoint = activeBefore.points.sortedBy { it.order }.last()
         val updated = surveyWithResolvedSelection(
             state.survey.updateActiveFloor { floor ->
                 floor.copy(points = floor.points.sortedBy { it.order }.dropLast(1))
@@ -1329,9 +1658,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val active = updated.activeFloor()
         val available = updated.availableSsids()
         val radius = active.radiusFraction ?: HeatmapEngine.recommendedRadius(active.points.size)
+        val roomMode = state.survey.mode == SurveyMode.RoomReport
+        val removedRoom = roomDisplayName(removedPoint)
         AppLog.i(
             "MainViewModel",
-            "Removing last point floor=${active.name} ${activeBefore.points.size} -> ${active.points.size}"
+            if (roomMode) {
+                "Removing last room reading room=$removedRoom readings=${activeBefore.points.size} -> ${active.points.size}"
+            } else {
+                "Removing last point floor=${active.name} ${activeBefore.points.size} -> ${active.points.size}"
+            }
         )
         _uiState.update {
             it.copy(
@@ -1341,7 +1676,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 availableSsids = available,
                 effectiveBandFilter = updated.bandFilter,
                 radiusFraction = radius,
-                statusMessage = if (active.points.isEmpty()) {
+                statusMessage = if (roomMode) {
+                    if (active.points.isEmpty()) {
+                        "All room readings removed."
+                    } else {
+                        "Removed last reading in $removedRoom. ${active.points.size} readings remain."
+                    }
+                } else if (active.points.isEmpty()) {
                     "All points on ${active.name} removed. Tap the plan to start a new survey."
                 } else {
                     "Removed last point on ${active.name}. ${active.points.size} points remain."
@@ -1572,7 +1913,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(statusMessage = "Turn on Use GPS before placing a point with GPS.") }
             return
         }
-        if (state.isBusy || state.wallDrawingEnabled || state.objectTool != null) return
+        if (state.isBusy || state.objectTool != null) return
         if (gpsAnchorLat == null || gpsAnchorLon == null || state.gpsFix == null) {
             _uiState.update { it.copy(statusMessage = "Waiting for a GPS anchor before placing a point.") }
             return
@@ -2359,7 +2700,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun customFloorPlan(floorId: String): FloorPlan = FloorPlan(
         fileName = customFloorPlanFileName(floorId),
-        sourceName = "Sketched on device",
+        sourceName = "Built on device",
         widthPx = 1600,
         heightPx = 1000,
         widthMeters = GPS_PLAN_WIDTH_METERS,
@@ -2370,6 +2711,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         heatmapJob?.cancel()
         val requestId = ++heatmapRequestId
         val state = _uiState.value
+        if (state.survey.mode == SurveyMode.RoomReport) {
+            _uiState.update { it.copy(heatmapImage = null, heatmapBuilding = false) }
+            return
+        }
+        if (state.survey.heatmapStyle == HeatmapStyle.RoomEstimate) {
+            _uiState.update { it.copy(heatmapImage = null, heatmapBuilding = false) }
+            return
+        }
         val active = state.survey.activeFloor()
         val plan = active.floorPlan
         val ssid = state.survey.selectedSsid

@@ -140,13 +140,27 @@ data class FloorData(
 )
 
 @Serializable
+enum class SurveyMode {
+    FloorPlan,
+    RoomReport
+}
+
+@Serializable
+enum class HeatmapStyle {
+    Points,
+    RoomEstimate
+}
+
+@Serializable
 data class Survey(
     val version: Int = 2,
     val name: String = "Home survey",
     val floors: List<FloorData> = listOf(FloorData()),
     val selectedFloorId: String? = null,
     val selectedSsid: String? = null,
-    val bandFilter: BandFilter = BandFilter.All
+    val bandFilter: BandFilter = BandFilter.All,
+    val mode: SurveyMode = SurveyMode.FloorPlan,
+    val heatmapStyle: HeatmapStyle = HeatmapStyle.Points
 )
 
 @Serializable
