@@ -25,6 +25,7 @@ enum class ScanFailureCode {
     PermissionDenied,
     LocationDisabled,
     WifiDisabled,
+    Throttled,
     Timeout,
     Error
 }
@@ -39,7 +40,8 @@ sealed interface ScanOutcome {
 
     data class Failure(
         val message: String,
-        val code: ScanFailureCode
+        val code: ScanFailureCode,
+        val retryAfterMs: Long = 0L
     ) : ScanOutcome
 }
 
@@ -47,6 +49,7 @@ class AndroidWifiScanner(private val context: Context) {
     private val appContext = context.applicationContext
     private val wifiManager: WifiManager
         get() = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    private val acceptedScanElapsedMs = mutableListOf<Long>()
 
     suspend fun scanOnce(timeoutMs: Long = DEFAULT_TIMEOUT_MS): ScanOutcome {
         val startedNs = SystemClock.elapsedRealtimeNanos()
@@ -57,11 +60,32 @@ class AndroidWifiScanner(private val context: Context) {
         AppLog.i("WifiScanner", "Starting scan request timeoutMs=$timeoutMs")
         val outcome = withTimeoutOrNull(timeoutMs) { awaitFreshScan(startedNs) }
         return outcome ?: ScanOutcome.Failure(
-            "No fresh Wi-Fi scan arrived within ${timeoutMs / 1000} seconds. Keep this screen open, check that Wi-Fi and Location are on, and try again.",
+            "The Wi-Fi scan did not finish within ${timeoutMs / 1000} seconds. Keep this screen open and try again.",
             ScanFailureCode.Timeout
         ).also {
             AppLog.w("WifiScanner", "Scan timed out after ${timeoutMs}ms")
         }
+    }
+
+    private fun recordAcceptedScan() {
+        val now = SystemClock.elapsedRealtime()
+        while (acceptedScanElapsedMs.isNotEmpty() && now - acceptedScanElapsedMs.first() >= SCAN_WINDOW_MS) {
+            acceptedScanElapsedMs.removeAt(0)
+        }
+        acceptedScanElapsedMs.add(now)
+        if (acceptedScanElapsedMs.size > MAX_TRACKED_SCANS) {
+            acceptedScanElapsedMs.removeAt(0)
+        }
+    }
+
+    private fun throttleRemainingMs(): Long {
+        val now = SystemClock.elapsedRealtime()
+        while (acceptedScanElapsedMs.isNotEmpty() && now - acceptedScanElapsedMs.first() >= SCAN_WINDOW_MS) {
+            acceptedScanElapsedMs.removeAt(0)
+        }
+        if (acceptedScanElapsedMs.size < MAX_SCANS_PER_WINDOW) return 0L
+        val oldest = acceptedScanElapsedMs.first()
+        return (oldest + SCAN_WINDOW_MS - now).coerceAtLeast(0L)
     }
 
     private fun preflightFailure(): ScanOutcome.Failure? {
@@ -244,19 +268,40 @@ class AndroidWifiScanner(private val context: Context) {
                 }
             }
 
-            try {
-                startedByApp = manager.startScan()
+            continuation.invokeOnCancellation {
+                AppLog.w("WifiScanner", "Scan wait canceled")
+                cleanupOnce()
+            }
+
+            startedByApp = try {
+                manager.startScan()
             } catch (t: Throwable) {
-                AppLog.w("WifiScanner", "startScan failed, waiting for passive scan", t)
+                AppLog.e("WifiScanner", "startScan failed", t)
+                finish(
+                    ScanOutcome.Failure(
+                        "Could not start a Wi-Fi scan: ${t.message ?: "unknown error"}",
+                        ScanFailureCode.Error
+                    )
+                )
+                return@suspendCancellableCoroutine
             }
             AppLog.i(
                 "WifiScanner",
                 "Listening for scan results, triggerAccepted=$startedByApp api=${Build.VERSION.SDK_INT}"
             )
-
-            continuation.invokeOnCancellation {
-                AppLog.w("WifiScanner", "Scan wait canceled")
-                cleanupOnce()
+            if (startedByApp) {
+                recordAcceptedScan()
+            } else {
+                val remaining = throttleRemainingMs()
+                val retryAfterMs = (if (remaining <= 0L) FALLBACK_THROTTLE_RETRY_MS else remaining + 1_000L)
+                val seconds = ((retryAfterMs + 999L) / 1000L).coerceAtLeast(1L)
+                val message = "Android limits Wi-Fi scans to $MAX_SCANS_PER_WINDOW every ${SCAN_WINDOW_MS / 60_000} minutes. " +
+                    "Next reading can start in about $seconds seconds."
+                AppLog.w(
+                    "WifiScanner",
+                    "Scan trigger rejected; retryAfterMs=$retryAfterMs message=$message"
+                )
+                finish(ScanOutcome.Failure(message, ScanFailureCode.Throttled, retryAfterMs))
             }
         }
 
@@ -291,8 +336,12 @@ class AndroidWifiScanner(private val context: Context) {
     }
 
     companion object {
-        const val DEFAULT_TIMEOUT_MS = 75_000L
+        const val DEFAULT_TIMEOUT_MS = 20_000L
         private const val FRESH_TOLERANCE_MICROS = 5_000_000L
+        private const val MAX_SCANS_PER_WINDOW = 4
+        private const val SCAN_WINDOW_MS = 120_000L
+        private const val MAX_TRACKED_SCANS = 8
+        private const val FALLBACK_THROTTLE_RETRY_MS = 30_000L
 
         fun bandForFrequency(frequencyMhz: Int): Band = when (frequencyMhz) {
             in 2400..2500 -> Band.GHz24

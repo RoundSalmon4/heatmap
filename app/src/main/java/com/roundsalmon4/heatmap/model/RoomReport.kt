@@ -8,7 +8,8 @@ data class RoomSignalSummary(
     val matchedCount: Int,
     val averageDbm: Float?,
     val strongestDbm: Int?,
-    val weakestDbm: Int?
+    val weakestDbm: Int?,
+    val rssiValues: List<Int> = emptyList()
 ) {
     val hasSignalData: Boolean get() = averageDbm != null
     val hasEnoughReadings: Boolean get() = readingCount >= MIN_ROOM_SAMPLE_POINTS
@@ -91,14 +92,13 @@ fun buildRoomReport(
             matchedCount = matches.size,
             averageDbm = average,
             strongestDbm = matches.maxOrNull(),
-            weakestDbm = matches.minOrNull()
+            weakestDbm = matches.minOrNull(),
+            rssiValues = matches
         )
     }.sortedWith(compareBy<RoomSignalSummary> { it.averageDbm == null }.thenBy { it.averageDbm ?: 0f })
     val withSignal = rooms.filter { it.averageDbm != null }
-    val wellSampled = withSignal.filter { it.matchedCount >= MIN_ROOM_SAMPLE_POINTS }
-    val comparisonBasis = wellSampled.ifEmpty { withSignal }
-    val strongest = comparisonBasis.maxByOrNull { it.averageDbm ?: Float.NEGATIVE_INFINITY }
-    val weakest = comparisonBasis.minByOrNull { it.averageDbm ?: Float.POSITIVE_INFINITY }
+    val strongest = withSignal.maxByOrNull { it.averageDbm ?: Float.NEGATIVE_INFINITY }
+    val weakest = withSignal.minByOrNull { it.averageDbm ?: Float.POSITIVE_INFINITY }
     val underSampled = rooms.filter { it.readingCount < MIN_ROOM_SAMPLE_POINTS }
     return RoomReportSummary(
         rooms = rooms,

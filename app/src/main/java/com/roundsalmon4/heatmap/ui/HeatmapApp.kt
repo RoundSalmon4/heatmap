@@ -49,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -424,6 +425,11 @@ private fun RoomReportScreen(
                 fontWeight = FontWeight.Bold
             )
             Text(
+                text = "Signal is measured in dBm. Values closer to 0 are stronger, for example -50 dBm is strong and -80 dBm is weak.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
                 text = "No floor plan needed. Stand in a room, take 2 or 3 readings, then move to the next room. Use a different name for each room, such as Bedroom 1 and Bedroom 2.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -607,31 +613,62 @@ private fun RoomReportSummaryCard(
                 )
             }
             val strongest = report.strongestRoom
-            val strongestAverage = strongest?.averageDbm
-            if (strongest != null && strongestAverage != null) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Strongest: ${strongest.roomName} at ${strongestAverage.roundToInt()} dBm (${signalQualityLabel(strongestAverage)})",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = reportSignalColor(strongestAverage)
-                )
-            }
             val weakest = report.weakestRoom
+            val strongestAverage = strongest?.averageDbm
             val weakestAverage = weakest?.averageDbm
-            if (weakest != null && weakestAverage != null) {
-                Text(
-                    text = "Weakest: ${weakest.roomName} at ${weakestAverage.roundToInt()} dBm (${signalQualityLabel(weakestAverage)})",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = reportSignalColor(weakestAverage)
-                )
-            }
-            if (strongest == null && weakest == null) {
+            val roomsWithData = report.rooms.filter { it.averageDbm != null }
+            if (strongest == null || weakest == null || strongestAverage == null || weakestAverage == null) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = "No ${selectedSsid ?: "network"} readings for $bandLabel yet.",
                     style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else if (roomsWithData.size == 1) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Only one room has ${selectedSsid ?: "network"} readings for $bandLabel: " +
+                        "${strongest.roomName} at ${formatOneDecimal(strongestAverage)} dBm average " +
+                        "(${signalQualityLabel(strongestAverage)}${matchingNote(strongest)}). " +
+                        "Add readings in another room to compare.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = reportSignalColor(strongestAverage)
+                )
+            } else {
+                Spacer(modifier = Modifier.height(4.dp))
+                val strongestText = formatOneDecimal(strongestAverage)
+                val weakestText = formatOneDecimal(weakestAverage)
+                if (strongestText == weakestText) {
+                    Text(
+                        text = "All ${roomsWithData.size} rooms with $bandLabel readings average about " +
+                            "$strongestText dBm (${signalQualityLabel(strongestAverage)}).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = reportSignalColor(strongestAverage)
+                    )
+                } else {
+                    Text(
+                        text = "Strongest room: ${strongest.roomName} at $strongestText dBm average " +
+                            "(${signalQualityLabel(strongestAverage)}${matchingNote(strongest)}).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = reportSignalColor(strongestAverage)
+                    )
+                    Text(
+                        text = "Weakest room: ${weakest.roomName} at $weakestText dBm average " +
+                            "(${signalQualityLabel(weakestAverage)}${matchingNote(weakest)}).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = reportSignalColor(weakestAverage)
+                    )
+                }
+            }
+            if (roomsWithData.size > 1) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Averages use only readings that saw the selected network and band.",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -696,7 +733,7 @@ private fun RoomReportCard(
                 Column(horizontalAlignment = Alignment.End) {
                     if (average != null) {
                         Text(
-                            text = "${average.roundToInt()} dBm",
+                            text = "${formatOneDecimal(average)} dBm avg",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = reportSignalColor(average)
@@ -720,10 +757,19 @@ private fun RoomReportCard(
             val high = room.strongestDbm
             if (average != null && low != null && high != null) {
                 Text(
-                    text = "Range $low to $high dBm, from ${room.matchedCount} of ${room.readingCount} readings.",
+                    text = "Range $low to $high dBm across ${room.matchedCount} of ${room.readingCount} readings.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (room.rssiValues.isNotEmpty()) {
+                    val shownValues = if (room.rssiValues.size > 8) room.rssiValues.take(8) else room.rssiValues
+                    val suffix = if (room.rssiValues.size > 8) ", ..." else ""
+                    Text(
+                        text = "Readings: ${shownValues.joinToString(", ")}$suffix dBm",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             } else {
                 Text(
                     text = "No ${selectedSsid ?: "network"} readings in this room for $bandLabel.",
@@ -812,9 +858,10 @@ private fun RoomReadingControls(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val coolingDown = state.scanCooldownSeconds > 0
                 Button(
                     onClick = onMeasureClick,
-                    enabled = state.roomNameDraft.isNotBlank() && !state.isBusy,
+                    enabled = state.roomNameDraft.isNotBlank() && !state.isBusy && !coolingDown,
                     modifier = Modifier.weight(1f)
                 ) {
                     if (state.isScanning) {
@@ -825,7 +872,13 @@ private fun RoomReadingControls(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                     }
-                    Text(if (state.isScanning) "Scanning..." else "Measure here")
+                    Text(
+                        when {
+                            state.isScanning -> "Scanning..."
+                            coolingDown -> "Wait ${state.scanCooldownSeconds}s"
+                            else -> "Measure here"
+                        }
+                    )
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 OutlinedButton(
@@ -854,6 +907,14 @@ private fun RoomReadingControls(
         }
     }
 }
+
+private fun matchingNote(room: RoomSignalSummary): String =
+    if (room.matchedCount in 1 until MIN_ROOM_SAMPLE_POINTS) {
+        val readingWord = if (room.matchedCount == 1) "reading" else "readings"
+        ", ${room.matchedCount} matching $readingWord"
+    } else {
+        ""
+    }
 
 private fun reportSignalColor(averageDbm: Float?): Color = when {
     averageDbm == null -> Color(0xFF607D8B)
@@ -1069,6 +1130,7 @@ private fun ControlsPanel(
     onMeasureClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var minimized by rememberSaveable { mutableStateOf(false) }
     Surface(
         modifier = modifier.padding(8.dp),
         shape = RoundedCornerShape(18.dp),
@@ -1076,17 +1138,62 @@ private fun ControlsPanel(
         tonalElevation = 4.dp,
         shadowElevation = 6.dp
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            FloorSwitcher(state = state, viewModel = viewModel)
-            Spacer(modifier = Modifier.height(4.dp))
-            if (state.selectedTab == AppTab.Heatmap) {
-                HeatmapControls(state = state, viewModel = viewModel)
+        Column(
+            modifier = Modifier.padding(
+                horizontal = 12.dp,
+                vertical = if (minimized) 2.dp else 12.dp
+            )
+        ) {
+            if (minimized) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = { minimized = false },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("Show options")
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    val floor = state.survey.activeFloor()
+                    Text(
+                        text = if (state.selectedTab == AppTab.Heatmap) {
+                            "Heatmap: ${floor.name}"
+                        } else {
+                            "Floor plan: ${floor.name}"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             } else {
-                SurveyControls(
-                    state = state,
-                    viewModel = viewModel,
-                    onMeasureClick = onMeasureClick
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        FloorSwitcher(state = state, viewModel = viewModel)
+                    }
+                    TextButton(
+                        onClick = { minimized = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("Minimize")
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                if (state.selectedTab == AppTab.Heatmap) {
+                    HeatmapControls(state = state, viewModel = viewModel)
+                } else {
+                    SurveyControls(
+                        state = state,
+                        viewModel = viewModel,
+                        onMeasureClick = onMeasureClick
+                    )
+                }
             }
         }
     }
@@ -1237,7 +1344,7 @@ private fun HeatmapControls(state: MainUiState, viewModel: MainViewModel) {
             )
         } else {
             Text(
-                text = "Estimated room heatmap: each room uses its average reading for the selected network and band, not positions within the room.",
+                text = "Estimated room heatmap: each room uses its average reading for the selected network and band, not positions within the room. Values closer to 0 dBm are stronger.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 2.dp)
@@ -1363,9 +1470,10 @@ private fun SurveyControls(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val coolingDown = state.scanCooldownSeconds > 0
             Button(
                 onClick = onMeasureClick,
-                enabled = state.pendingPoint != null && !state.isBusy,
+                enabled = state.pendingPoint != null && !state.isBusy && !coolingDown,
                 modifier = Modifier.weight(1f)
             ) {
                 if (state.isScanning) {
@@ -1376,7 +1484,13 @@ private fun SurveyControls(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                 }
-                Text(if (state.isScanning) "Scanning..." else "Measure here")
+                Text(
+                    when {
+                        state.isScanning -> "Scanning..."
+                        coolingDown -> "Wait ${state.scanCooldownSeconds}s"
+                        else -> "Measure here"
+                    }
+                )
             }
             Spacer(modifier = Modifier.width(8.dp))
             OutlinedButton(

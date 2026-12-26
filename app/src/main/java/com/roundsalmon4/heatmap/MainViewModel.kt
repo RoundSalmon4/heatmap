@@ -50,6 +50,7 @@ import com.roundsalmon4.heatmap.model.roomNamesFromPoints
 import com.roundsalmon4.heatmap.model.updateActiveFloor
 import com.roundsalmon4.heatmap.model.withGridSquareFeet
 import com.roundsalmon4.heatmap.wifi.AndroidWifiScanner
+import com.roundsalmon4.heatmap.wifi.ScanFailureCode
 import com.roundsalmon4.heatmap.wifi.ScanOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -132,6 +133,7 @@ data class MainUiState(
     val pendingPoint: NormalizedPoint? = null,
     val isScanning: Boolean = false,
     val isImporting: Boolean = false,
+    val scanCooldownSeconds: Int = 0,
     val objectTool: PlanObjectType? = null,
     val selectedObjectId: String? = null,
     val gpsEnabled: Boolean = false,
@@ -165,6 +167,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var heatmapJob: Job? = null
     private var radiusPreviewJob: Job? = null
     private var heatmapRequestId = 0L
+    private var scanCooldownJob: Job? = null
+    private var scanCooldownUntilMs: Long = 0L
 
     private var gpsListener: LocationListener? = null
     private val gpsActiveProviders = mutableSetOf<String>()
@@ -1463,6 +1467,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun measureAtPending() {
         val state = _uiState.value
+        if (state.isScanning || state.isImporting || state.scanCooldownSeconds > 0) return
         if (state.survey.mode == SurveyMode.RoomReport) {
             measureRoomReading()
             return
@@ -1535,17 +1540,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 is ScanOutcome.Failure -> {
-                    AppLog.w(
-                        "MainViewModel",
-                        "Measurement failed code=${outcome.code} message=${outcome.message}"
-                    )
-                    _uiState.update {
-                        it.copy(
-                            isScanning = false,
-                            statusMessage = outcome.message,
-                            snackbarMessage = outcome.message
-                        )
-                    }
+                    handleScanFailure(outcome, "Measurement failed")
                 }
             }
         }
@@ -1553,7 +1548,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun measureRoomReading() {
         val state = _uiState.value
-        if (state.isScanning || state.isImporting) return
+        if (state.isScanning || state.isImporting || state.scanCooldownSeconds > 0) return
         val cleaned = state.roomNameDraft.trim().replace(Regex("\\s+"), " ").take(MAX_ROOM_NAME_LENGTH)
         if (cleaned.isBlank()) {
             _uiState.update {
@@ -1565,7 +1560,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val roomName = existingRoomName(activeBefore.points, cleaned) ?: cleaned
         AppLog.i(
             "MainViewModel",
-            "Room reading requested room=$roomName readings=${activeBefore.points.size}"
+            "Room reading requested room=$roomName totalReadings=${activeBefore.points.size}"
         )
         _uiState.update {
             it.copy(
@@ -1629,18 +1624,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 is ScanOutcome.Failure -> {
-                    AppLog.w(
-                        "MainViewModel",
-                        "Room reading failed room=$roomName code=${outcome.code} message=${outcome.message}"
-                    )
-                    _uiState.update {
-                        it.copy(
-                            isScanning = false,
-                            statusMessage = outcome.message,
-                            snackbarMessage = outcome.message
-                        )
-                    }
+                    handleScanFailure(outcome, "Room reading failed room=$roomName")
                 }
+            }
+        }
+    }
+
+    private fun handleScanFailure(outcome: ScanOutcome.Failure, context: String) {
+        val throttled = outcome.code == ScanFailureCode.Throttled
+        val retrySeconds = if (throttled) {
+            ((outcome.retryAfterMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+        } else {
+            0
+        }
+        AppLog.w(
+            "MainViewModel",
+            "$context code=${outcome.code} message=${outcome.message} retryAfterMs=${outcome.retryAfterMs}"
+        )
+        _uiState.update {
+            it.copy(
+                isScanning = false,
+                scanCooldownSeconds = if (throttled) retrySeconds else it.scanCooldownSeconds,
+                statusMessage = outcome.message,
+                snackbarMessage = outcome.message
+            )
+        }
+        if (throttled) {
+            beginScanCooldown(outcome.retryAfterMs)
+        }
+    }
+
+    private fun beginScanCooldown(retryAfterMs: Long) {
+        scanCooldownJob?.cancel()
+        scanCooldownUntilMs = SystemClock.elapsedRealtime() + retryAfterMs
+        scanCooldownJob = viewModelScope.launch {
+            while (true) {
+                val remainingMs = scanCooldownUntilMs - SystemClock.elapsedRealtime()
+                val seconds = if (remainingMs > 0L) {
+                    ((remainingMs + 999L) / 1000L).toInt()
+                } else {
+                    0
+                }
+                _uiState.update { state ->
+                    val showsThrottleMessage = state.statusMessage.startsWith(SCAN_THROTTLE_PREFIX)
+                    state.copy(
+                        scanCooldownSeconds = seconds,
+                        statusMessage = when {
+                            seconds > 0 && showsThrottleMessage ->
+                                "$SCAN_THROTTLE_PREFIX to 4 every 2 minutes. Next reading can start in about $seconds seconds."
+                            seconds == 0 && showsThrottleMessage ->
+                                "Scan limit cleared. Tap Measure here to try again."
+                            else -> state.statusMessage
+                        }
+                    )
+                }
+                if (seconds == 0) break
+                delay(500L)
             }
         }
     }
@@ -2841,5 +2880,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val ROOM_SNAP_METERS = 0.6f
         private const val PLAN_SCALE_MIN_WIDTH_METERS = 1f
         private const val PLAN_SCALE_MAX_WIDTH_METERS = 1000f
+        private const val SCAN_THROTTLE_PREFIX = "Android limits Wi-Fi scans"
     }
 }
