@@ -26,10 +26,11 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         AppLog.i("MainActivity", "onStart")
+        viewModel.onAppForeground()
     }
 
     override fun onStop() {
-        viewModel.stopGpsAssist()
+        viewModel.onAppBackground()
         AppLog.i("MainActivity", "onStop")
         super.onStop()
     }

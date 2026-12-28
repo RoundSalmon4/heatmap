@@ -1,8 +1,6 @@
 package com.roundsalmon4.heatmap.model
 
 import kotlinx.serialization.Serializable
-import kotlin.math.hypot
-import kotlin.math.sqrt
 
 @Serializable
 enum class Band(val label: String) {
@@ -42,160 +40,63 @@ data class Observation(
 )
 
 @Serializable
-data class SamplePoint(
+data class RoomReading(
     val id: String,
-    val order: Int,
-    val x: Float,
-    val y: Float,
     val timestampMs: Long,
-    val observations: List<Observation> = emptyList(),
-    val label: String = ""
+    val observations: List<Observation> = emptyList()
 )
 
 @Serializable
-data class FloorPlan(
-    val fileName: String,
-    val sourceName: String = "",
-    val widthPx: Int,
-    val heightPx: Int,
-    val widthMeters: Float = 14f,
-    val isDemo: Boolean = false,
-    val isCustom: Boolean = false
-)
-
-const val GPS_PLAN_WIDTH_METERS = 28f
-const val CUSTOM_PLAN_GRID_CELL_PX = 40
-const val METERS_TO_FEET = 3.2808399f
-const val MIN_ROOM_SAMPLE_POINTS = 3
-
-fun FloorPlan.planHeightMeters(): Float =
-    widthMeters * heightPx.toFloat() / widthPx.coerceAtLeast(1).toFloat()
-
-fun FloorPlan.distanceMeters(a: NormalizedPoint, b: NormalizedPoint): Float {
-    val width = widthMeters.coerceAtLeast(0.01f)
-    val height = width * heightPx.toFloat() / widthPx.coerceAtLeast(1).toFloat()
-    val dx = (a.x - b.x) * width
-    val dy = (a.y - b.y) * height
-    return hypot(dx, dy)
-}
-
-fun FloorPlan.gridSquareFeet(): Float {
-    val cellMeters = widthMeters * CUSTOM_PLAN_GRID_CELL_PX / widthPx.coerceAtLeast(1).toFloat()
-    val cellFeet = cellMeters * METERS_TO_FEET
-    return cellFeet * cellFeet
-}
-
-fun FloorPlan.withGridSquareFeet(squareFeet: Float): FloorPlan {
-    val sideMeters = sqrt(squareFeet) / METERS_TO_FEET
-    val widthMeters = sideMeters * widthPx.coerceAtLeast(1).toFloat() / CUSTOM_PLAN_GRID_CELL_PX
-    return copy(widthMeters = widthMeters)
-}
-
-@Serializable
-enum class PlanObjectType(val label: String) {
-    Room("Room"),
-    Wall("Wall"),
-    Door("Door"),
-    Window("Window")
-}
-
-@Serializable
-data class PlanObject(
+data class WeakSpot(
     val id: String,
-    val type: PlanObjectType,
-    val x: Float,
-    val y: Float,
-    val width: Float,
-    val height: Float,
-    val name: String = ""
-)
-
-fun PlanObject.displayName(): String = name.trim().ifBlank { type.label }
-
-fun PlanObject.containsPoint(x: Float, y: Float): Boolean {
-    val halfWidth = width / 2f
-    val halfHeight = height / 2f
-    return x >= this.x - halfWidth && x <= this.x + halfWidth &&
-        y >= this.y - halfHeight && y <= this.y + halfHeight
-}
-
-fun PlanObject.pointCount(points: List<SamplePoint>): Int =
-    points.count { containsPoint(it.x, it.y) }
-
-fun PlanObject.areaSquareFeet(plan: FloorPlan): Float {
-    val widthFeet = width * plan.widthMeters * METERS_TO_FEET
-    val heightFeet = height * plan.planHeightMeters() * METERS_TO_FEET
-    return widthFeet * heightFeet
-}
-
-@Serializable
-data class FloorData(
-    val id: String = "floor-1",
-    val name: String = "Floor 1",
-    val floorPlan: FloorPlan? = null,
-    val points: List<SamplePoint> = emptyList(),
-    val wallStrokes: List<List<NormalizedPoint>> = emptyList(),
-    val radiusFraction: Float? = null,
-    val objects: List<PlanObject> = emptyList()
+    val ssid: String,
+    val bssid: String = "",
+    val rssiDbm: Int,
+    val timestampMs: Long,
+    val note: String = "",
+    val automatic: Boolean = false
 )
 
 @Serializable
-enum class SurveyMode {
-    FloorPlan,
-    RoomReport
-}
-
-@Serializable
-enum class HeatmapStyle {
-    Points,
-    RoomEstimate
-}
+data class RoomRecord(
+    val name: String,
+    val readings: List<RoomReading> = emptyList(),
+    val weakSpots: List<WeakSpot> = emptyList()
+)
 
 @Serializable
 data class Survey(
-    val version: Int = 2,
-    val name: String = "Home survey",
-    val floors: List<FloorData> = listOf(FloorData()),
-    val selectedFloorId: String? = null,
+    val version: Int = 3,
+    val name: String = "My home",
+    val rooms: List<RoomRecord> = emptyList(),
     val selectedSsid: String? = null,
-    val bandFilter: BandFilter = BandFilter.All,
-    val mode: SurveyMode = SurveyMode.FloorPlan,
-    val heatmapStyle: HeatmapStyle = HeatmapStyle.Points
+    val bandFilter: BandFilter = BandFilter.All
 )
 
-@Serializable
-data class NormalizedPoint(val x: Float, val y: Float)
+const val MIN_ROOM_SAMPLE_POINTS = 3
+const val MAX_ROOM_NAME_LENGTH = 40
+const val MAX_WEAK_SPOT_NOTE_LENGTH = 80
 
-data class GpsFix(
-    val x: Float,
-    val y: Float,
-    val accuracyMeters: Float = 0f
-)
-
-fun Survey.activeFloor(): FloorData =
-    floors.firstOrNull { it.id == selectedFloorId } ?: floors.firstOrNull() ?: FloorData()
-
-fun Survey.updateActiveFloor(transform: (FloorData) -> FloorData): Survey {
-    val active = activeFloor()
-    val updatedFloors = floors.map { floor ->
-        if (floor.id == active.id) transform(floor) else floor
-    }
-    return copy(floors = updatedFloors, selectedFloorId = active.id)
-}
-
-fun Survey.allPoints(): List<SamplePoint> = floors.flatMap { it.points }
-
-fun Survey.totalPointCount(): Int = floors.sumOf { it.points.size }
-
-fun SamplePoint.bestRssiFor(ssid: String, bandFilter: BandFilter): Int? =
-    observations.asSequence()
+fun List<Observation>.bestRssiFor(ssid: String, bandFilter: BandFilter): Int? =
+    asSequence()
         .filter { it.ssid == ssid && bandFilter.accepts(it.band) }
         .maxOfOrNull { it.rssiDbm }
 
+fun RoomReading.bestRssiFor(ssid: String, bandFilter: BandFilter): Int? =
+    observations.bestRssiFor(ssid, bandFilter)
+
+fun roomKey(name: String): String = name.trim().lowercase()
+
+fun Survey.allReadings(): List<RoomReading> = rooms.flatMap { it.readings }
+
+fun Survey.totalReadingCount(): Int = rooms.sumOf { it.readings.size }
+
+fun Survey.totalWeakSpotCount(): Int = rooms.sumOf { it.weakSpots.size }
+
 fun Survey.availableSsids(): List<String> {
     val strongest = LinkedHashMap<String, Int>()
-    for (point in allPoints()) {
-        for (observation in point.observations) {
+    for (reading in allReadings()) {
+        for (observation in reading.observations) {
             if (observation.ssid.isBlank()) continue
             val current = strongest[observation.ssid]
             if (current == null || observation.rssiDbm > current) {
@@ -209,7 +110,7 @@ fun Survey.availableSsids(): List<String> {
 }
 
 fun Survey.hasBand(band: BandFilter): Boolean {
-    val points = allPoints()
-    if (band == BandFilter.All) return points.any { it.observations.isNotEmpty() }
-    return points.any { point -> point.observations.any { band.accepts(it.band) } }
+    val readings = allReadings()
+    if (band == BandFilter.All) return readings.any { it.observations.isNotEmpty() }
+    return readings.any { reading -> reading.observations.any { band.accepts(it.band) } }
 }

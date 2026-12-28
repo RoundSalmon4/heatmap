@@ -24,71 +24,50 @@ data class RoomReportSummary(
     val recommendation: String
 )
 
-fun roomDisplayName(sample: SamplePoint): String =
-    sample.label.trim().ifBlank { "Unnamed room" }
+data class RoomWeakSpotGroup(
+    val roomName: String,
+    val spots: List<WeakSpot>,
+    val worstRssiDbm: Int
+)
 
-fun roomNamesFromPoints(points: List<SamplePoint>): List<String> {
-    val seen = LinkedHashMap<String, String>()
-    for (point in points.sortedBy { it.order }) {
-        val name = roomDisplayName(point)
-        val key = name.lowercase()
-        if (key !in seen) seen[key] = name
-    }
-    return seen.values.toList()
+fun cleanRoomName(raw: String): String =
+    raw.trim().replace(Regex("\\s+"), " ").take(MAX_ROOM_NAME_LENGTH)
+
+fun existingRoomName(rooms: List<RoomRecord>, candidate: String): String? {
+    val key = roomKey(candidate)
+    if (key.isEmpty()) return null
+    return rooms.firstOrNull { roomKey(it.name) == key }?.name
 }
 
-fun existingRoomName(points: List<SamplePoint>, candidate: String): String? {
-    val trimmed = candidate.trim()
-    if (trimmed.isEmpty()) return null
-    return roomNamesFromPoints(points).firstOrNull { it.equals(trimmed, ignoreCase = true) }
-}
-
-fun roomEstimatesFor(
-    rooms: List<PlanObject>,
-    points: List<SamplePoint>,
-    selectedSsid: String?,
-    bandFilter: BandFilter
-): Map<String, RoomSignalSummary> {
-    val summaries = buildRoomReport(points, selectedSsid, bandFilter).rooms
-        .associateBy { it.roomName.trim().lowercase() }
-    return rooms.filter { it.type == PlanObjectType.Room }.associate { room ->
-        val name = room.displayName()
-        val summary = summaries[name.trim().lowercase()] ?: RoomSignalSummary(
-            roomName = name,
-            readingCount = 0,
-            matchedCount = 0,
-            averageDbm = null,
-            strongestDbm = null,
-            weakestDbm = null
-        )
-        room.id to summary
-    }
-}
+fun weakSpotGroups(rooms: List<RoomRecord>): List<RoomWeakSpotGroup> =
+    rooms.filter { it.weakSpots.isNotEmpty() }
+        .map { room ->
+            RoomWeakSpotGroup(
+                roomName = room.name,
+                spots = room.weakSpots.sortedWith(
+                    compareBy<WeakSpot> { it.rssiDbm }.thenByDescending { it.timestampMs }
+                ),
+                worstRssiDbm = room.weakSpots.minOf { it.rssiDbm }
+            )
+        }
+        .sortedBy { it.worstRssiDbm }
 
 fun buildRoomReport(
-    points: List<SamplePoint>,
+    rooms: List<RoomRecord>,
     selectedSsid: String?,
     bandFilter: BandFilter
 ): RoomReportSummary {
-    val roomOrder = LinkedHashMap<String, String>()
-    val roomSamples = LinkedHashMap<String, MutableList<SamplePoint>>()
-    for (point in points.sortedBy { it.order }) {
-        val name = roomDisplayName(point)
-        val key = name.lowercase()
-        if (key !in roomOrder) roomOrder[key] = name
-        roomSamples.getOrPut(key) { mutableListOf() }.add(point)
-    }
-    val rooms = roomOrder.map { (key, roomName) ->
-        val samples = roomSamples[key].orEmpty()
+    val summaries = rooms.map { room ->
+        val readings = room.readings.sortedBy { it.timestampMs }
         val matches = if (selectedSsid.isNullOrBlank()) {
             emptyList()
         } else {
-            samples.mapNotNull { it.bestRssiFor(selectedSsid, bandFilter) }
+            readings.mapNotNull { it.bestRssiFor(selectedSsid, bandFilter) }
         }
         val average = if (matches.isEmpty()) null else matches.average().toFloat()
         RoomSignalSummary(
-            roomName = roomName,
-            readingCount = samples.size,
+            roomName = room.name,
+            readingCount = readings.size,
             matchedCount = matches.size,
             averageDbm = average,
             strongestDbm = matches.maxOrNull(),
@@ -96,13 +75,13 @@ fun buildRoomReport(
             rssiValues = matches
         )
     }.sortedWith(compareBy<RoomSignalSummary> { it.averageDbm == null }.thenBy { it.averageDbm ?: 0f })
-    val withSignal = rooms.filter { it.averageDbm != null }
+    val withSignal = summaries.filter { it.averageDbm != null }
     val strongest = withSignal.maxByOrNull { it.averageDbm ?: Float.NEGATIVE_INFINITY }
     val weakest = withSignal.minByOrNull { it.averageDbm ?: Float.POSITIVE_INFINITY }
-    val underSampled = rooms.filter { it.readingCount < MIN_ROOM_SAMPLE_POINTS }
+    val underSampled = summaries.filter { it.readingCount < MIN_ROOM_SAMPLE_POINTS }
     return RoomReportSummary(
-        rooms = rooms,
-        totalReadings = points.size,
+        rooms = summaries,
+        totalReadings = rooms.sumOf { it.readings.size },
         strongestRoom = strongest,
         weakestRoom = weakest,
         underSampledRooms = underSampled,
